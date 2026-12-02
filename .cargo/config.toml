@@ -1,0 +1,7 @@
+[build]
+# Pixel format of the nodem-rs framebuffer; same as the nodem-nrf9151 firmware.
+# One of rgb332, rgb444, rgb555, rgb565, rgb666, rgb24 (no cfg = 1 bit/pixel indexed).
+rustflags = ["--cfg", "nodem_mode=\"rgb24\""]
+
+[env]
+NODEM_ARCH = "DESKTOP"

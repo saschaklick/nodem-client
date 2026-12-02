@@ -1,0 +1,32 @@
+[package]
+name = "nodem-client"
+version = "0.1.0"
+edition = "2024"
+authors = ["Sascha Klick"]
+description = "Desktop client for the nodem UI rendering framework, behaving like the nodem-esp32 / nodem-nrf9151 firmware"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(nodem_mode)'] }
+
+[features]
+default = ["dom", "vm", "sdl2"]
+# DOM pages (`page=` / `xml=` commands, XML parser)
+dom = ["nodem-rs/dom", "nodem-rs/xml"]
+# virtmach VM (`vm.` commands, programs from packages, time interrupt)
+vm = ["nodem-rs/vm"]
+# SDL2 window. Without it the client runs headless (control interface only).
+sdl2 = ["dep:sdl2"]
+
+[dependencies]
+crossterm = "0.29.0"
+ctrlc = { version = "3", features = ["termination"] }
+interprocess = "2"
+log = "0.4"
+nodem-rs = { path = "../nodem-rs", default-features = false, features = ["std", "alloc", "runtime", "inspect", "ninepatch", "demo", "stencil"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+sdl2 = { version = "0.37", optional = true }
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+
+[build-dependencies]
+winresource = "0.1.34"

@@ -1,0 +1,396 @@
+//! The command controller: the "#..." commands of nodem-nrf9151's ZephyrControl (ffi/control.rs),
+//! with the desktop's store and window behind them, and the "pkg" upload into the package file.
+//!
+//! Everything nodem-rs itself understands (surface commands, "page=", "xml=", "vm.*", "info",
+//! "pkg", ...) is handled by nodem-rs before a line gets here.
+
+use std::fmt::Write;
+
+use nodem_rs::control::{Control, ControlMode, IControl, IControlLoader, LoaderRet};
+use nodem_rs::media::Media;
+
+use crate::cloud;
+use crate::config::{self, Colors, Corner, MenuDriver, NodemConfig, OutputConfig};
+use crate::store::{PKG_CAPACITY, Store};
+
+const REG_CODE_LEN: usize = 6;
+const DEVICE_NAME_LEN: std::ops::RangeInclusive<usize> = 3..=64;
+const PING_DEFAULT_SECS: i32 = 60;
+const PING_INTERVAL_RANGE: std::ops::RangeInclusive<i32> = 1..=3600;
+
+#[repr(u8)]
+#[derive(PartialEq, Clone, Copy)]
+enum Ret {
+    Ok = 0,
+    Error = 1,
+    MalformedValue = 2,
+}
+
+pub struct ClientControl {
+    pub store: Store,
+    /// Size of the package currently loaded from the store, 0 if none; set by the device.
+    pub pkg_size: usize,
+    /// The connection to the cloud, once there is one.
+    pub cloud: Option<cloud::Status>,
+    /// The command being run came over the cloud: it may not stop the client.
+    pub remote: bool,
+    restart: bool,
+    quit: bool,
+    pkg_ready: bool,
+    display_changed: bool,
+    loader_mode: ControlMode,
+    loader_buf: Vec<u8>,
+}
+
+impl ClientControl {
+    pub fn new(store: Store) -> Self {
+        Self {
+            store,
+            pkg_size: 0,
+            cloud: None,
+            remote: false,
+            restart: false,
+            quit: false,
+            pkg_ready: false,
+            display_changed: false,
+            loader_mode: ControlMode::LineMode,
+            loader_buf: Vec::new(),
+        }
+    }
+
+    /// Writes the defaults of whatever has none yet, so "#cfg" / "#nvs" show what is in use.
+    pub fn ensure_defaults(&mut self) {
+        let nodem_ok = self.store.get_str(config::NODEM_KEY).is_some_and(|v| !v.is_empty() && NodemConfig::parse(v).is_some());
+        if !nodem_ok {
+            let _ = self.store.set_str(config::NODEM_KEY, &NodemConfig::default_string());
+        }
+        let output_ok = self.store.get_str(config::OUTPUT_KEY).is_some_and(|v| OutputConfig::parse(v).is_some());
+        if !output_ok {
+            let _ = self.store.set_str(config::OUTPUT_KEY, config::OUTPUT_DEFAULT);
+        }
+        let menu_ok = self.store.get_str(config::MENU_KEY).is_some_and(|v| MenuDriver::parse(v).is_some());
+        if !menu_ok {
+            let _ = self.store.set_str(config::MENU_KEY, config::MENU_DEFAULT);
+        }
+        let overlay_ok = self.store.get_str(config::OVERLAY_KEY).is_some_and(|v| Corner::parse_setting(v).is_some());
+        if !overlay_ok {
+            let _ = self.store.set_str(config::OVERLAY_KEY, config::OVERLAY_DEFAULT);
+        }
+        if !self.store.get_str(config::BACKGROUND_COLOR_KEY).is_some_and(|v| config::parse_rgb(v).is_some()) {
+            let _ = self.store.set_str(config::BACKGROUND_COLOR_KEY, config::BACKGROUND_COLOR_DEFAULT);
+        }
+        if !self.store.get_str(config::COLORS_KEY).is_some_and(|v| Colors::parse(v).is_some()) {
+            let _ = self.store.set_str(config::COLORS_KEY, config::COLORS_DEFAULT);
+        }
+        if !self.store.get_i32("ping").is_some_and(|v| PING_INTERVAL_RANGE.contains(&v)) {
+            let _ = self.store.set_i32("ping", PING_DEFAULT_SECS);
+        }
+    }
+
+    pub fn nodem_config(&self) -> NodemConfig {
+        self.store.get_str(config::NODEM_KEY).and_then(NodemConfig::parse).unwrap_or_default()
+    }
+
+    pub fn output_config(&self) -> OutputConfig {
+        self.store
+            .get_str(config::OUTPUT_KEY)
+            .and_then(OutputConfig::parse)
+            .or_else(|| OutputConfig::parse(config::OUTPUT_DEFAULT))
+            .expect("the default output is valid")
+    }
+
+    /// The color of the window outside of what the surface is drawn on.
+    pub fn background_color(&self) -> [u8; 3] {
+        self.store.get_str(config::BACKGROUND_COLOR_KEY).and_then(config::parse_rgb).unwrap_or_else(|| config::parse_rgb(config::BACKGROUND_COLOR_DEFAULT).expect("valid default"))
+    }
+
+    /// The colors of the output window.
+    pub fn colors_config(&self) -> Colors {
+        self.store.get_str(config::COLORS_KEY).and_then(Colors::parse).unwrap_or_default()
+    }
+
+    /// The corner the frame rate is shown in, none for off.
+    pub fn overlay_config(&self) -> Option<Corner> {
+        self.store.get_str(config::OVERLAY_KEY).and_then(Corner::parse_setting).flatten()
+    }
+
+    /// Whether the connection status overlay is on ("#status"); it is unless it was turned off.
+    pub fn status_shown(&self) -> bool {
+        self.store.get_i32("status") != Some(0)
+    }
+
+    pub fn menu_config(&self) -> MenuDriver {
+        self.store.get_str(config::MENU_KEY).and_then(MenuDriver::parse).unwrap_or_default()
+    }
+
+    /// Keeps the output as it is now (a frame was moved): the display already shows it.
+    pub fn store_output(&mut self, output: &OutputConfig) {
+        let _ = self.store.set_str(config::OUTPUT_KEY, &output.format());
+    }
+
+    /// "#reset": set until taken, and only taken after the reply has been sent.
+    pub fn take_restart(&mut self) -> bool {
+        std::mem::take(&mut self.restart)
+    }
+
+    /// "#quit": set until taken, and only taken after the reply has been sent.
+    pub fn take_quit(&mut self) -> bool {
+        std::mem::take(&mut self.quit)
+    }
+
+    /// A package was stored and is to be (re)loaded.
+    pub fn take_pkg_ready(&mut self) -> bool {
+        std::mem::take(&mut self.pkg_ready)
+    }
+
+    /// "#nodem" or "#output" changed.
+    pub fn take_display_changed(&mut self) -> bool {
+        std::mem::take(&mut self.display_changed)
+    }
+
+    fn set_str(&mut self, key: &str, value: &str) -> Ret {
+        if self.store.set_str(key, value).is_ok() { Ret::Ok } else { Ret::Error }
+    }
+
+    fn set_i32(&mut self, key: &str, value: i32) -> Ret {
+        if self.store.set_i32(key, value).is_ok() { Ret::Ok } else { Ret::Error }
+    }
+
+    fn stat(&self, media: &Media, res: &mut dyn Write) {
+        let ping = self.store.get_i32("ping").unwrap_or(PING_DEFAULT_SECS);
+        let _ = write!(res, "dev,{ping},{},\r\n", free_memory());
+
+        let _ = write!(res, "pkg,{},{},", self.pkg_size, PKG_CAPACITY);
+        if self.pkg_size > 0 {
+            for c in media.get_meta().chars() {
+                let _ = res.write_char(if c == '\r' || c == '\n' { ' ' } else { c });
+            }
+        }
+        let _ = res.write_str("\r\n");
+
+        // "cloud,<registration>,<connection>,<host>,<name>,<error>"
+        let registered = self.store.get_str("device_id").is_some_and(|id| !id.is_empty());
+        let connection = self.cloud.as_ref().and_then(|c| c.lock().ok().map(|c| c.connection)).unwrap_or("disconnected");
+        let _ = write!(
+            res,
+            "cloud,{},{connection},{},{},\r\n",
+            if registered { "registered" } else { "no_reg" },
+            self.store.get_str("cloud_host").unwrap_or(""),
+            self.store.get_str("device_name").unwrap_or(""),
+        );
+        let _ = write!(res, "output,{}\r\n", self.output_config().format());
+        // no LED matrix either, see config::hub75_valid
+        let _ = write!(res, "hub75,0,,\r\n");
+    }
+}
+
+/// Available memory of the machine in bytes, 0 if unknown.
+fn free_memory() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+            line.split_whitespace().nth(1)?.parse::<u64>().ok()
+        })
+        .map_or(0, |kib| kib * 1024)
+}
+
+impl IControl for ClientControl {
+    fn process_line(&mut self, line: &str, media: &Media, res: &mut dyn Write) -> (bool, std::fmt::Result) {
+        let prefix = "#";
+        let Some(line) = line.strip_prefix(prefix) else {
+            return (false, Ok(()));
+        };
+
+        let (command, args) = line.split_once(',').unwrap_or((line, ""));
+        let command = command.trim();
+        let mut ret = Ret::Ok;
+
+        match command {
+            "reset" => self.restart = true,
+            // stops the client; not from the cloud: what runs here is not for it to end
+            "quit" if self.remote => ret = Ret::Error,
+            "quit" => self.quit = true,
+            // "#reg,<code>,<name>": both are validated before either is written, so a bad name
+            // can not be left behind next to an accepted code. They are what the next start with
+            // --register registers with: an instance keeps the id it was registered as.
+            "reg" => {
+                let (code, name) = args.split_once(',').unwrap_or((args, ""));
+                let (code, name) = (code.trim(), name.trim());
+                if code.len() != REG_CODE_LEN || !DEVICE_NAME_LEN.contains(&name.len()) {
+                    ret = Ret::MalformedValue;
+                } else if self.set_str("reg_code", code) != Ret::Ok || self.set_str("device_name", name) != Ret::Ok {
+                    ret = Ret::Error;
+                }
+            }
+            // "#host,<host>": the cloud host, bare "#host" clears back to the default of the conf
+            // dir. The registration was issued by the host it was made with, so this is the
+            // host of the next --register, not of the running connection.
+            "host" => {
+                let host = args.trim();
+                let stored = if host.is_empty() { self.store.remove("cloud_host") } else { self.store.set_str("cloud_host", host) };
+                if stored.is_err() {
+                    ret = Ret::Error;
+                }
+            }
+            // "#ping,<seconds>": websocket keepalive interval, bare "#ping" is the default.
+            "ping" => {
+                let arg = args.trim();
+                let secs = if arg.is_empty() { Some(PING_DEFAULT_SECS) } else { arg.parse().ok().filter(|s| PING_INTERVAL_RANGE.contains(s)) };
+                match secs {
+                    Some(secs) => ret = self.set_i32("ping", secs),
+                    None => ret = Ret::MalformedValue,
+                }
+            }
+            // "#status,<0|1>": whether the connection status overlay is shown.
+            "status" => match args.trim() {
+                "" | "1" => ret = self.set_i32("status", 1),
+                "0" => ret = self.set_i32("status", 0),
+                _ => ret = Ret::MalformedValue,
+            },
+            "nvs" => {
+                let _ = res.write_str(&self.store.list());
+            }
+            "stat" => self.stat(media, res),
+            // "#output,window:<screen>[:<width>:<height>[:<x>:<y>]]" or "#output,screen:<screen>":
+            // where the framebuffer is shown, a bare "#output" is the default.
+            "output" => {
+                // size and place the value leaves out stay as they are, for when the output is a
+                // window or frame again; a bare "#output" starts over
+                let parsed = match args.trim() {
+                    "" => OutputConfig::parse(config::OUTPUT_DEFAULT),
+                    value => OutputConfig::parse_over(value, &self.output_config()),
+                };
+                match parsed {
+                    Some(parsed) => {
+                        ret = self.set_str(config::OUTPUT_KEY, &parsed.format());
+                        self.display_changed |= ret == Ret::Ok;
+                    }
+                    None => ret = Ret::MalformedValue,
+                }
+            }
+            // "#overlay,top-left|top-right|bottom-left|bottom-right|off": the corner of the window
+            // the frame rate is shown in; a bare "#overlay" is off.
+            "overlay" => match Corner::parse_setting(args) {
+                Some(corner) => {
+                    ret = self.set_str(config::OVERLAY_KEY, Corner::format_setting(corner));
+                    self.display_changed |= ret == Ret::Ok;
+                }
+                None => ret = Ret::MalformedValue,
+            },
+            // "#background_color,<#rrggbb>": the color of the window outside of the surface; a
+            // bare "#background_color" is the default.
+            "background_color" => {
+                let value = if args.trim().is_empty() { config::BACKGROUND_COLOR_DEFAULT } else { args.trim() };
+                match config::parse_rgb(value) {
+                    Some(color) => {
+                        ret = self.set_str(config::BACKGROUND_COLOR_KEY, &config::format_rgb(color));
+                        self.display_changed |= ret == Ret::Ok;
+                    }
+                    None => ret = Ret::MalformedValue,
+                }
+            }
+            // "#colors,<background>,<dots>", both "#rrggbb": the colors of the output window,
+            // where nothing is drawn and the dotted border; a bare "#colors" is the default.
+            "colors" => {
+                let value = if args.trim().is_empty() { config::COLORS_DEFAULT } else { args.trim() };
+                match Colors::parse(value) {
+                    Some(colors) => {
+                        ret = self.set_str(config::COLORS_KEY, &colors.format());
+                        self.display_changed |= ret == Ret::Ok;
+                    }
+                    None => ret = Ret::MalformedValue,
+                }
+            }
+            // "#menu,sdl2popup", "#menu,sdl2:<scale>" or "#menu,surface": where the context menu
+            // is drawn, a bare "#menu" is the default.
+            "menu" => {
+                let value = if args.trim().is_empty() { config::MENU_DEFAULT } else { args.trim() };
+                match MenuDriver::parse(value) {
+                    Some(driver) => {
+                        ret = self.set_str(config::MENU_KEY, &driver.format());
+                        self.display_changed |= ret == Ret::Ok;
+                    }
+                    None => ret = Ret::MalformedValue,
+                }
+            }
+            // "#hub75,<...>": no LED matrix here, the value is checked and stored only.
+            "hub75" => {
+                let value = args.trim();
+                if config::hub75_valid(value) {
+                    ret = self.set_str(config::HUB75_KEY, value);
+                } else {
+                    ret = Ret::MalformedValue;
+                }
+            }
+            // "#nodem,<width>:<height>:<bits_per_pixel>[,<device>...]": the framebuffer's size
+            // and how each driver shows it, a bare "#nodem" is the default.
+            "nodem" => match NodemConfig::parse(args) {
+                Some(config) => {
+                    ret = self.set_str(config::NODEM_KEY, &config.format());
+                    self.display_changed |= ret == Ret::Ok;
+                }
+                None => ret = Ret::MalformedValue,
+            },
+            "cfg" => {
+                for key in [config::OUTPUT_KEY, config::MENU_KEY, config::OVERLAY_KEY, config::HUB75_KEY, config::NODEM_KEY] {
+                    let _ = write!(res, "{key}={}\r\n", self.store.get_str(key).unwrap_or(""));
+                }
+            }
+            _ => ret = Ret::Error,
+        }
+
+        Control::send_result(prefix, ret as u8, res)
+    }
+
+    fn get_loader(&mut self) -> Option<&mut dyn IControlLoader> {
+        Some(self)
+    }
+}
+
+/// "pkg" uploads go to the package file. "ota" is not supported: there is no firmware to update.
+impl IControlLoader for ClientControl {
+    fn process_loader_start(&mut self, mode: ControlMode, len: usize) -> usize {
+        self.loader_mode = mode;
+        self.loader_buf.clear();
+        match mode {
+            ControlMode::PKGMode if len <= PKG_CAPACITY => {
+                self.loader_buf.reserve_exact(len);
+                PKG_CAPACITY
+            }
+            ControlMode::PKGMode => {
+                log::error!("package of {len}b does not fit {PKG_CAPACITY}b");
+                0
+            }
+            _ => {
+                log::error!("upload mode not supported");
+                0
+            }
+        }
+    }
+
+    fn process_loader_data(&mut self, buf: &[u8], _pos: usize) {
+        if self.loader_mode == ControlMode::PKGMode {
+            self.loader_buf.extend_from_slice(buf);
+        }
+    }
+
+    fn process_loader_end(&mut self) -> LoaderRet {
+        let mode = std::mem::replace(&mut self.loader_mode, ControlMode::LineMode);
+        if mode != ControlMode::PKGMode {
+            return LoaderRet::UnsupportedMode;
+        }
+        let data = std::mem::take(&mut self.loader_buf);
+        log::info!("pkg loader end: {}b", data.len());
+        match self.store.write_pkg(&data) {
+            Ok(()) => {
+                self.pkg_ready = true;
+                LoaderRet::Ok
+            }
+            Err(e) => {
+                log::error!("package could not be stored: {e}");
+                LoaderRet::PKGFailed
+            }
+        }
+    }
+}

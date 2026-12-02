@@ -1,0 +1,3 @@
+target/
+# instances: device ids, secrets, received packages
+conf/*/

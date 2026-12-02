@@ -1,0 +1,100 @@
+# nodem-client
+
+Desktop client for the [nodem](../nodem-rs) UI framework. It behaves like the `nodem-esp32` and
+`nodem-nrf9151` firmware: the nodem-rs runtime renders into a framebuffer, commands arrive as text
+lines, and an SDL2 window plays the part of the OLED.
+
+```
+cargo run --release -- -i                # window + commands on stdin, attached to the console
+cargo run --release -- -i --port 1234    # ... and TCP control on 127.0.0.1:1234
+cargo run --release                      # without -i: detaches from the console and runs in the background
+cargo run --release -- --help
+cargo run --no-default-features --features dom,vm   # headless
+```
+
+Features: `dom` (pages), `vm` (virtmach, `vm.*` commands, time interrupt) and `sdl2` (window); all on by default.
+The pixel format is set by `--cfg nodem_mode=...` in `.cargo/config.toml` (rgb24, like the nRF).
+
+## Control interface
+
+Without `-i` / `--interactive` the client detaches from the console: it starts itself again in a
+session of its own with no stdin/stdout/stderr (so closing the terminal does not end it) and the
+command returns after printing the pid. If that process ends within 1.5 s (instance already running,
+nothing to start, ...) the command says so; run it with `-i` to see the log. With `-i` it stays
+attached, logs to stderr and reads commands from stdin. Detached it is controlled over TCP
+(`--port`) or the cloud, and stopped with `kill <pid>` (`#quit`, or the Quit menu entry).
+
+`-a` / `--attach <target>` connects to a client that is already running and sends it what is typed
+(or piped) on stdin, printing its replies; the bytes pass unchanged, so binary commands such as
+package uploads work too. `<target>` is an instance of the conf dir, a pid, or the path of a device
+config (the file or its directory). It checks that the pid file is locked, i.e. the process is alive,
+and connects to the instance's local control socket: `conf/<id>/control.sock` on Unix (a Unix domain
+socket, mode 0600, left over after a crash and replaced at the next start) or the named pipe
+`\\.\pipe\nodem-client-<hash of the directory>` on Windows. No network port is involved, so no
+`--port` is needed. The connection is closed (and the command ends) when stdin ends or the client's
+process ends. The control interfaces serve one client at a time: attaching replaces whoever was
+connected on the socket. (A Unix socket path is limited to about 100 characters; with a longer conf
+dir path the client logs an error and `--attach` does not work.)
+
+Lines over stdin (`-i`), over the local socket (`--attach`), or over TCP (`nc 127.0.0.1 <port>`) when a port is configured: no port is opened
+unless `--port <port>` or `port=<port>` in the configuration says so. `<port>` is a number (1-65535;
+tried again every 10 s until it is free) or `random` (a random port from 1024 up; when it is taken
+another is tried, 10 tries in all, then the client runs without a port). The address that was opened
+is logged and written to `conf/<id>/listen`. `--port` overrides `port`; it is read at start.
+
+ Everything nodem-rs understands (`info`, surface
+commands, `page=`, `xml=`, `vm.*`, `pkg` uploads) works as on the firmware, plus the nRF's `#` commands,
+each answered with `#<code>` (0 ok, 1 error, 2 malformed value):
+
+| command | |
+|---|---|
+| `#reset` | restart the runtime (the reply is sent first) |
+| `#quit` | stop the client (the reply is sent first). Only from the local interfaces (socket, TCP, stdin); the cloud gets `#1` |
+| `#reg,<code>,<name>` / `#host[,<host>]` / `#ping[,<s>]` / `#status[,0\|1]` | stored as on the device; there is no cloud connection |
+| `#nvs` | list the stored `key=value` pairs |
+| `#stat` | `dev`, `pkg`, `modem`, `cloud`, `output`, `hub75` lines |
+| `#output,window:<screen>[:<w>:<h>[:<x>:<y>]]` | show the framebuffer in a window on a screen (`<screen>`: its number or id, see `--list-screens`); `<w>:<h>` is the window's size in pixels (0 or none: the mapped framebuffer's size times `--scale`), `<x>:<y>` its place on the screen (none: centered). Applied live; bare `#output` is `window:0` |
+| `#menu,<driver>` | where the right-click context menu is drawn: `sdl2popup[:<scale>]` (default; a borderless window per menu and submenu, `<scale>` window pixels per menu pixel, 2 without), `sdl2:<scale>` (an overlay on the output window, `<scale>` window pixels per menu pixel, 1-16; plain `sdl2` is scale 1) or `surface` (into the nodem surface, shown the way the `output` entry of `#nodem` maps it); bare `#menu` is the default. `--menu <driver>` overrides it for a run |
+| `#overlay,<corner>` | shows the frame rate the surface is rendered at in a corner of the window, drawn with nodem's system font: `top-left`, `top-right`, `bottom-left`, `bottom-right`, or `off` (default, also a bare `#overlay`) |
+| `#background_color,<#rrggbb>` | the color of the window where the surface is not drawn: around the image in a window or full screen that is larger than it, and the parts of an image that the mapping leaves outside the framebuffer. Default `#101010`, also a bare `#background_color`; stored as `background_color`, applied live |
+| `#colors,<background>,<dots>` | the colors of the output window, each `#rrggbb` (or `#rgb`): the background (where nothing was drawn, and around the image) and the dotted border of an output nodem does not feed. Default `#101010,#404040`, also a bare `#colors`; stored as `colors`, applied live |
+| `#output,screen:<screen>` | show it full screen on a screen |
+| `#nodem,<w>:<h>:<bpp>[,output:<x>:<y>:<sx>:<sy>]` | framebuffer size, applied live (the buffer is allocated again to fit, up to 8192 per side / 32M pixels); bpp is the build's. `output` maps the framebuffer onto the window like the `oled` of the firmware did (shifted by x, y, every pixel scaled sx x sy); without it the window shows an animated dotted border only. A `hub75` entry stays locked to nodem's internal resolution (128x64 pixels at most) and is only stored |
+| `#hub75,...` | geometry is checked and stored only (no LED matrix) |
+| `#cfg` | `output`, `menu`, `overlay`, `hub75`, `nodem` |
+
+`pkg` uploads (also the ones the cloud pushes) are stored in the instance's `pkg.bin` and loaded at once and at every start; `ota` is rejected.
+
+
+## conf dir and instances
+
+All instances share one conf dir: `conf/` of this source tree, or `--conf` / `$NODEM_CLIENT_CONF`.
+
+```
+conf/config          defaults, read at every start: cloud_host, reg_code, device_name, ...
+conf/int.pkg         the default package, used while an instance has none of its own
+conf/*.pem           root certificates TLS to the cloud trusts (nothing else is)
+conf/<id>/config     one instance: device_id, device_secret, serial, and what #nvs shows
+conf/<id>/pkg.bin    the package it received
+conf/<id>/pid        the process id, while it runs (locked: a second client of the same instance does not start)
+conf/<id>/control.sock  the local control socket (named pipe on Windows), while it runs
+conf/<id>/listen     the TCP address of its control interface (--port), while it runs
+```
+
+An instance is registered with the cloud (`POST /api/devices/register`, with `cloud_host` and
+`reg_code` of the defaults) once, under a unique serial; the id the cloud issues names its directory.
+It then connects to `wss://<cloud_host>/ws/device`, where the cloud sends commands and packages.
+
+- `nodem-client --id <ID>` runs that instance, `--register` registers a new one (`--code`, `--name`, `--host` override the defaults).
+- Without either: the only instance is started, none registers one, several are an error listing them.
+
+`#reg` and `#host` only store the code/name and host that the next `--register` uses.
+
+After the intro animation the client shows page 0, or runs program 0 if the packages have no page 0. `--page <N>` or `--program <N>` start that page/program instead. It is shown again after `#reset` and when a new package arrives.
+
+## Icon
+
+`assets/nodem-client.svg` is the logo. `assets/make-icons.sh` renders it (inkscape and ImageMagick)
+into `icon-128.rgba` (embedded; the icon of every window the client opens), `nodem-client.ico`
+(embedded into the Windows executable by `build.rs`) and `nodem-client.png` (256 px, for desktop
+entries). Run it again after changing the logo.

@@ -158,14 +158,20 @@ const MAX_CLIENTS: usize = 16;
 /// permissions of the directory and the file say who may connect); on Windows a named pipe,
 /// named after the directory.
 pub fn local_name(dir: &std::path::Path) -> io::Result<interprocess::local_socket::Name<'static>> {
+    local_name_of(dir, "control")
+}
+
+/// Where the local socket `<what>.sock` of the instance in `dir` is (`control`, `uart0`, ...).
+pub fn local_name_of(dir: &std::path::Path, what: &str) -> io::Result<interprocess::local_socket::Name<'static>> {
     use interprocess::local_socket::{GenericFilePath, GenericNamespaced, ToFsName, ToNsName};
     if cfg!(windows) {
         let full = std::fs::canonicalize(dir)?;
         // FNV-1a: the same name on every start, for any directory
         let hash = full.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
-        format!("nodem-client-{hash:016x}").to_ns_name::<GenericNamespaced>().map(|n| n.into_owned())
+        let suffix = if what == "control" { String::new() } else { format!("-{what}") };
+        format!("nodem-client-{hash:016x}{suffix}").to_ns_name::<GenericNamespaced>().map(|n| n.into_owned())
     } else {
-        dir.join("control.sock").to_fs_name::<GenericFilePath>().map(|n| n.into_owned())
+        dir.join(format!("{what}.sock")).to_fs_name::<GenericFilePath>().map(|n| n.into_owned())
     }
 }
 

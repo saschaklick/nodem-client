@@ -223,7 +223,7 @@ impl PeripheralsView {
                             state.set_adc(index, adc_value(rect, *x));
                             self.held = Some(index);
                         }
-                        Kind::Led | Kind::Pwm => {}
+                        Kind::Led | Kind::Pwm | Kind::Uart | Kind::I2c => {}
                     }
                 }
                 true
@@ -253,7 +253,7 @@ impl PeripheralsView {
 
     /// Draws the window if what it shows has changed.
     pub fn draw(&mut self, pump: &EventPump) {
-        let version = lock(&self.shared).version;
+        let version = lock(&self.shared).changes();
         if (!self.stale && version == self.drawn) || self.last_draw.elapsed() < MIN_INTERVAL {
             return;
         }
@@ -280,17 +280,25 @@ impl PeripheralsView {
                         Kind::Adc => state.adc_of(i).map(|value| (value, None)),
                         _ => None,
                     };
-                    (p.kind, on, color, analog)
+                    (p.kind, on, color, analog, state.uart_of(i), state.i2c_of(i))
                 })
                 .collect();
             let status = self.hover.and_then(|i| state.peripherals.get(i)).map(|p| {
-                let name = p.label.clone().unwrap_or_else(|| match p.kind { Kind::Led => "LED", Kind::Button => "Button", Kind::Switch => "Switch", Kind::Pwm => "PWM", Kind::Adc => "ADC" }.to_string());
+                let name = p.label.clone().unwrap_or_else(|| match p.kind { Kind::Led => "LED", Kind::Button => "Button", Kind::Switch => "Switch", Kind::Pwm => "PWM", Kind::Adc => "ADC", Kind::Uart => "UART", Kind::I2c => "I2C" }.to_string());
+                if p.kind == Kind::I2c {
+                    let pins = [p.sda.map(|s| format!("SDA pin {s}")), p.scl.map(|s| format!("SCL pin {s}")), p.baudrate.map(|b| format!("{} kHz", b as f64 / 1000.0))].into_iter().flatten().collect::<Vec<_>>();
+                    return [format!("I2C {} - {name} - 0x{:02x}", p.pin, p.address.unwrap_or(0))].into_iter().chain(pins).collect::<Vec<_>>().join(" - ");
+                }
+                if p.kind == Kind::Uart {
+                    let pins = [p.tx.map(|t| format!("TX pin {t}")), p.rx.map(|r| format!("RX pin {r}"))].into_iter().flatten().collect::<Vec<_>>().join(", ");
+                    return format!("Uart {} - {name} - {pins}", p.pin);
+                }
                 status_text(p.pin as i32, &name, &p.key.as_ref().map_or_else(Vec::new, |keys| keys.names()))
             });
             (state.cells.clone(), tiles, status)
         };
 
-        for (i, (kind, on, color, analog)) in tiles.iter().enumerate() {
+        for (i, (kind, on, color, analog, uart, i2c)) in tiles.iter().enumerate() {
             let rect = tile_rect(cells[i]);
             let edge = if self.hover == Some(i) { EDGE_HOVER } else { EDGE };
             let _ = surface.fill_rect(rect, rgb(edge));
@@ -300,6 +308,8 @@ impl PeripheralsView {
                 Kind::Led => draw_led(&mut surface, cx, cy, *on, *color),
                 Kind::Button => draw_button(&mut surface, cx, cy, *on),
                 Kind::Switch => draw_switch(&mut surface, cx, cy, *on),
+                Kind::I2c => draw_i2c(&mut self.text, &mut surface, rect, *i2c),
+                Kind::Uart => draw_uart(&mut self.text, &mut surface, rect, *uart),
                 Kind::Pwm | Kind::Adc => {
                     let (fraction, frequency) = analog.unwrap_or((0.0, None));
                     draw_analog(&mut self.text, &mut surface, rect, fraction, *kind == Kind::Pwm, frequency, *color, self.hover == Some(i));
@@ -352,6 +362,43 @@ fn tile_text(overlay: &mut TextOverlay, surface: &mut sdl2::surface::SurfaceRef,
     let Some(image) = overlay.image_with(text, TILE_BG, color) else { return };
     let (w, h) = (image.width() as i32 * scale, image.height() as i32 * scale);
     let _ = image.blit_scaled(Rect::new(0, 0, image.width(), image.height()), surface, Rect::new(cx - w / 2, top, w as u32, h as u32));
+}
+
+/// Bytes as a short count: 999, 1.2k, 34k, 5M.
+fn count_text(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=9_999 => format!("{}.{}k", n / 1000, n % 1000 / 100),
+        10_000..=999_999 => format!("{}k", n / 1000),
+        _ => format!("{}M", n / 1_000_000),
+    }
+}
+
+/// An i2c device: its address, and under it the number of register changes (`CHG`).
+fn draw_i2c(overlay: &mut TextOverlay, surface: &mut sdl2::surface::SurfaceRef, rect: Rect, i2c: Option<(u8, u64)>) {
+    let cx = rect.x() + rect.width() as i32 / 2;
+    let (address, changes) = i2c.unwrap_or((0, 0));
+    tile_text(overlay, surface, &format!("0x{address:02X}"), BAR_TEXT, TEXT_SCALE, cx, rect.y() + 5);
+    tile_text(overlay, surface, &format!("CHG {}", count_text(changes)), BAR_IDLE, 1, cx, rect.y() + 20);
+}
+
+/// A uart: `<port>:<baud rate>` (`--` until a program sets it up), and under it, each on a line,
+/// the bytes sent (`TX`) and received (`RX`) of the ones it has.
+fn draw_uart(overlay: &mut TextOverlay, surface: &mut sdl2::surface::SurfaceRef, rect: Rect, uart: Option<(i16, u32, Option<u64>, Option<u64>)>) {
+    let cx = rect.x() + rect.width() as i32 / 2;
+    let (port, baud, sent, received) = uart.unwrap_or((0, 0, None, None));
+    let baud = if baud == 0 { "--".to_string() } else { baud.to_string() };
+    let mut lines = vec![(format!("{port}:{baud}"), BAR_TEXT)];
+    lines.extend(sent.map(|n| (format!("TX {}", count_text(n)), BAR_IDLE)));
+    lines.extend(received.map(|n| (format!("RX {}", count_text(n)), BAR_IDLE)));
+    // a line of the font with its padding is 6 pixels high, two apart, together in the middle
+    const LINE: i32 = 6;
+    const SPACE: i32 = 2;
+    let total = lines.len() as i32 * LINE + (lines.len() as i32 - 1) * SPACE;
+    let top = rect.y() + (rect.height() as i32 - total) / 2;
+    for (i, (text, color)) in lines.iter().enumerate() {
+        tile_text(overlay, surface, text, *color, 1, cx, top + i as i32 * (LINE + SPACE));
+    }
 }
 
 /// A pwm or an adc: the percentage, for a pwm the frequency in Hz smaller below it, and a bar

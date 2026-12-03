@@ -30,7 +30,26 @@
 //! own: the `gpio_*` functions do not know them, and `pwm_*` and `adc_*` only know the pins of a
 //! `pwm` and an `adc`.
 //!
-//! `connect` (`"<instance>.<pin>"`, optional, on a button, switch or pwm) links it to a pin of
+//! `uart` is a serial port: its `port` (or `pin`) is the number a program addresses it with in
+//! `uart_*`, `tx` and `rx` are the pins it sends and receives on. Either one can be left out (or
+//! `null`) for a uart that only receives or only sends; it needs one of them. Its pins are of their
+//! own too, no other peripheral can have them.
+//! The window shows one tile with `<port>:<baud rate>` and, under it, the number of bytes sent (`T`)
+//! and received (`R`). While the instance runs, the socket `uart<port>.sock` in its directory is the
+//! wire: what a program sends is written to every client connected to it, and what the clients
+//! write can be read by the program. With a `connect` what is sent also goes to uart `<pin>` of the
+//! other instance as `^uart<pin>=<payload>`; what arrives that way is read like the rest. The
+//! payload is ASCII, with `\\`, `\n`, `\r` and `\xHH` for what is not printable.
+//!
+//! `i2c` is a device on an i2c bus the program is the controller of (`i2c_*`): `port` is the bus
+//! number (devices of one bus share it), `address` (or `i2c_address`) the 7 bit address of the
+//! device, `registers` what its registers start as (`{ "0": 2, "0x10": 255 }`, the others are 0),
+//! `sda` and `scl` the pins of the bus and `baudrate` the speed in Hz it can follow: a bus that runs
+//! faster does not reach it (a bus error). Its registers are also kept in the file
+//! `i2c<port>-0x<address>.toml` of the instance's directory, see `i2c`; the file is watched and
+//! reloaded when it is changed, the window shows the address and counts the registers that changed.
+//!
+//! `connect` (`"<instance>.<pin>"`, optional, on a button, switch, pwm or uart) links it to a pin of
 //! another instance, by its id or `device_name`: when it changes, and at the start, that instance
 //! is told with `^<pin>=<0|1>` for the level of an input, or `^pwm<pin>=<value>,<hz>` for a pwm
 //! (the duty cycle as a value from 0 to 2^15, the whole period; see `link`). An instance that is told (a `^` command,
@@ -56,6 +75,8 @@ pub enum Kind {
     Switch,
     Pwm,
     Adc,
+    Uart,
+    I2c,
 }
 
 impl Kind {
@@ -87,7 +108,29 @@ impl Keys {
 pub struct Peripheral {
     #[serde(rename = "type")]
     pub kind: Kind,
+    /// The pin a program addresses it by; of a `uart` (written `port` too) its port number.
+    #[serde(alias = "port")]
     pub pin: VMAtom,
+    /// The pin a `uart` sends on, none for one that only receives.
+    #[serde(default)]
+    pub tx: Option<VMAtom>,
+    /// The pin a `uart` receives on, none for one that only sends.
+    #[serde(default)]
+    pub rx: Option<VMAtom>,
+    /// The pins of the bus an `i2c` device is on.
+    #[serde(default)]
+    pub sda: Option<VMAtom>,
+    #[serde(default)]
+    pub scl: Option<VMAtom>,
+    /// 7 bit address of an `i2c` device.
+    #[serde(default, alias = "i2c_address")]
+    pub address: Option<i64>,
+    /// The bus speed in Hz an `i2c` device keeps up with.
+    #[serde(default)]
+    pub baudrate: Option<u32>,
+    /// The registers an `i2c` device starts with, `{"<register>": <byte>}`.
+    #[serde(default)]
+    pub registers: Option<std::collections::BTreeMap<String, i64>>,
     #[serde(default)]
     pub label: Option<String>,
     /// `#rrggbb`, of a led.
@@ -168,6 +211,19 @@ pub enum Refused {
     WrongValue,
 }
 
+/// A simulated uart: what a program set up, what went out, and its wire.
+pub struct Uart {
+    /// Baud rate, 0 until `uart_setup`.
+    pub baud: u32,
+    /// Whether it sends (has a tx pin), and whether it receives.
+    pub tx: bool,
+    pub rx: bool,
+    /// Bytes sent by the program.
+    pub sent: u64,
+    pub inbox: crate::uart::SharedInbox,
+    wire: Option<crate::uart::Wire>,
+}
+
 /// The frequency a pwm pin is set to, and the duty cycle it was given.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pwm {
@@ -192,6 +248,8 @@ pub struct Adc {
 const REFERENCES: [i64; 3] = [3300, 1200, 2500];
 /// Resolution of an `adc` that does not say.
 const DEFAULT_BITS: u8 = 12;
+/// What `uart_write_available` says: the wire takes bytes as fast as they come.
+const UART_ROOM: VMAtom = 1024;
 
 /// What the programs and the window share.
 pub struct State {
@@ -208,6 +266,11 @@ pub struct State {
     pwm: std::collections::BTreeMap<VMAtom, Pwm>,
     adc: std::collections::BTreeMap<VMAtom, Adc>,
     adc_reference: usize,
+    uart: std::collections::BTreeMap<VMAtom, Uart>,
+    /// The i2c buses by number: the speed in kHz a program set up, 0 until then.
+    i2c_bus: std::collections::BTreeMap<VMAtom, u32>,
+    /// The i2c devices, by the index of their peripheral.
+    i2c: std::collections::BTreeMap<usize, crate::i2c::Device>,
     /// Counts what changed, for the window to draw again.
     pub version: u64,
     /// Where the levels of connected inputs are sent to.
@@ -218,6 +281,24 @@ pub type Shared = Arc<Mutex<State>>;
 
 pub fn lock(shared: &Shared) -> MutexGuard<'_, State> {
     shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How often the files of the i2c devices are looked at.
+const REGISTER_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Watches the register files of the i2c devices for as long as the state lives.
+fn watch_registers(shared: &Shared) {
+    if lock(shared).i2c.is_empty() {
+        return;
+    }
+    let weak = Arc::downgrade(shared);
+    std::thread::spawn(move || {
+        while let Some(shared) = weak.upgrade() {
+            lock(&shared).poll_registers();
+            drop(shared);
+            std::thread::sleep(REGISTER_POLL);
+        }
+    });
 }
 
 impl State {
@@ -252,9 +333,78 @@ impl State {
             if p.bits.is_some_and(|b| b == 0 || b as u32 >= VMAtom::BITS) {
                 return Err(format!("peripheral {i}: bits is 1 to {}", VMAtom::BITS - 1));
             }
+            if p.kind != Kind::Uart && (p.tx.is_some() || p.rx.is_some()) {
+                return Err(format!("peripheral {i}: only a uart has tx and rx"));
+            }
+            if p.kind == Kind::Uart {
+                if p.tx.is_none() && p.rx.is_none() {
+                    return Err(format!("peripheral {i}: a uart needs a tx or an rx pin"));
+                }
+                if p.tx.is_some() && p.tx == p.rx {
+                    return Err(format!("peripheral {i}: tx and rx are the same pin"));
+                }
+                for pin in [p.tx, p.rx].into_iter().flatten() {
+                    if pin < 0 {
+                        return Err(format!("peripheral {i}: pin {pin} is not a pin number"));
+                    }
+                }
+            }
+            if p.kind != Kind::I2c && (p.sda.is_some() || p.scl.is_some() || p.address.is_some() || p.baudrate.is_some() || p.registers.is_some()) {
+                return Err(format!("peripheral {i}: only an i2c has sda, scl, address, baudrate and registers"));
+            }
+            if p.kind == Kind::I2c {
+                match p.address {
+                    Some(a) if (0..128).contains(&a) => {}
+                    Some(a) => return Err(format!("peripheral {i}: address {a} is not a 7 bit address")),
+                    None => return Err(format!("peripheral {i}: an i2c needs an address")),
+                }
+                if p.baudrate == Some(0) {
+                    return Err(format!("peripheral {i}: baudrate is at least 1"));
+                }
+                if p.sda.is_some() && p.sda == p.scl {
+                    return Err(format!("peripheral {i}: sda and scl are the same pin"));
+                }
+                if p.sda.is_some_and(|p| p < 0) || p.scl.is_some_and(|p| p < 0) {
+                    return Err(format!("peripheral {i}: sda and scl are pin numbers"));
+                }
+                if let Some(registers) = &p.registers {
+                    crate::i2c::registers_of(registers.iter().map(|(k, v)| (k.as_str(), *v))).map_err(|e| format!("peripheral {i}: {e}"))?;
+                }
+                for (o, other) in file.peripherals[..i].iter().enumerate() {
+                    if other.kind != Kind::I2c || other.pin != p.pin {
+                        continue;
+                    }
+                    if other.address == p.address {
+                        return Err(format!("peripheral {i}: bus {} has a device at 0x{:02x} already (peripheral {o})", p.pin, p.address.unwrap_or(0)));
+                    }
+                    // the pins are the bus's: devices of it that name them agree
+                    if (other.sda.is_some() && p.sda.is_some() && other.sda != p.sda) || (other.scl.is_some() && p.scl.is_some() && other.scl != p.scl) {
+                        return Err(format!("peripheral {i}: bus {} has other pins in peripheral {o}", p.pin));
+                    }
+                }
+            }
+            if matches!(p.kind, Kind::Uart | Kind::I2c) {
+                // a pin is in one place: the pins of a uart or a bus belong to nothing else
+                let pins = |q: &Peripheral| -> Vec<VMAtom> {
+                    match q.kind {
+                        Kind::Uart => [q.tx, q.rx].into_iter().flatten().collect(),
+                        Kind::I2c => [q.sda, q.scl].into_iter().flatten().collect(),
+                        _ => vec![q.pin],
+                    }
+                };
+                for pin in pins(p) {
+                    let taken = file.peripherals.iter().enumerate().any(|(o, other)| o != i && pins(other).contains(&pin) && !(p.kind == Kind::I2c && other.kind == Kind::I2c && p.pin == other.pin));
+                    if taken {
+                        return Err(format!("peripheral {i}: pin {pin} is used by another peripheral"));
+                    }
+                }
+            }
+            if p.kind == Kind::Uart && file.peripherals[..i].iter().any(|o| o.kind == Kind::Uart && o.pin == p.pin) {
+                return Err(format!("peripheral {i}: uart {} is there twice", p.pin));
+            }
             if let Some(connect) = &p.connect {
-                if !(p.kind.is_input() || p.kind == Kind::Pwm) {
-                    return Err(format!("peripheral {i}: only a button, a switch or a pwm can connect"));
+                if !(p.kind.is_input() || matches!(p.kind, Kind::Pwm | Kind::Uart)) {
+                    return Err(format!("peripheral {i}: only a button, a switch, a pwm or a uart can connect"));
                 }
                 crate::link::parse(connect).map_err(|e| format!("peripheral {i}: connect {e}"))?;
             }
@@ -297,9 +447,9 @@ impl State {
         }
         let grid = (cells.iter().map(|c| c.0).max().unwrap_or(0) + 1, cells.iter().map(|c| c.1).max().unwrap_or(0) + 1);
         let key_codes = file.peripherals.iter().map(|p| p.key.as_ref().map_or_else(Vec::new, |keys| keys.names().into_iter().filter_map(key_code).collect())).collect();
-        let mut state = Self { active: vec![false; count], key_codes, key_held: vec![Vec::new(); count], peripherals: file.peripherals, cells, grid, pins: Default::default(), pwm: Default::default(), adc: Default::default(), adc_reference: 0, version: 1, links: None };
-        let pins: Vec<(Kind, VMAtom, Option<f64>, Option<u8>)> = state.peripherals.iter().map(|p| (p.kind, p.pin, p.value, p.bits)).collect();
-        for (kind, pin, value, bits) in pins {
+        let mut state = Self { active: vec![false; count], key_codes, key_held: vec![Vec::new(); count], peripherals: file.peripherals, cells, grid, pins: Default::default(), pwm: Default::default(), adc: Default::default(), adc_reference: 0, uart: Default::default(), i2c_bus: Default::default(), i2c: Default::default(), version: 1, links: None };
+        let pins: Vec<(Kind, VMAtom, Option<f64>, Option<u8>, bool, bool)> = state.peripherals.iter().map(|p| (p.kind, p.pin, p.value, p.bits, p.tx.is_some(), p.rx.is_some())).collect();
+        for (kind, pin, value, bits, tx, rx) in pins {
             match kind {
                 Kind::Pwm => {
                     // the duty cycle it shows (and tells what is connected) until a program sets it up
@@ -308,9 +458,23 @@ impl State {
                 Kind::Adc => {
                     state.adc.entry(pin).or_insert(Adc { bits: bits.unwrap_or(DEFAULT_BITS), used: None, value: value.unwrap_or(0.0) / 100.0 });
                 }
+                Kind::I2c => {}
+                Kind::Uart => {
+                    state.uart.entry(pin).or_insert(Uart { baud: 0, tx, rx, sent: 0, inbox: Default::default(), wire: None });
+                }
                 _ => {
                     state.pins.entry(pin).or_default();
                 }
+            }
+        }
+        for i in 0..count {
+            let p = &state.peripherals[i];
+            if p.kind == Kind::I2c {
+                let registers = p.registers.as_ref().map_or(Ok(Default::default()), |r| crate::i2c::registers_of(r.iter().map(|(k, v)| (k.as_str(), *v)))).map_err(|e| format!("peripheral {i}: {e}"))?;
+                let device = crate::i2c::Device::new(p.address.unwrap_or(0) as u8, &registers);
+                let pin = p.pin;
+                state.i2c_bus.entry(pin).or_insert(0);
+                state.i2c.insert(i, device);
             }
         }
         for i in 0..count {
@@ -325,7 +489,11 @@ impl State {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut state = Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         state.start_links(store.conf_dir());
-        Ok(Some(Arc::new(Mutex::new(state))))
+        state.open_wires(store.dir());
+        state.open_registers(store.dir());
+        let shared = Arc::new(Mutex::new(state));
+        watch_registers(&shared);
+        Ok(Some(shared))
     }
 
     /// A button is pressed or let go, a switch put on or off.
@@ -361,6 +529,34 @@ impl State {
         for i in 0..self.peripherals.len() {
             if !std::mem::take(&mut self.key_held[i]).is_empty() {
                 self.set_active(i, false);
+            }
+        }
+    }
+
+    /// The files of the i2c devices: read, or made.
+    fn open_registers(&mut self, dir: &std::path::Path) {
+        for (index, device) in self.i2c.iter_mut() {
+            device.attach(dir, self.peripherals[*index].pin as i32);
+        }
+    }
+
+    /// Looks at the files of the devices: true if registers changed.
+    fn poll_registers(&mut self) {
+        let mut changed = false;
+        for device in self.i2c.values_mut() {
+            changed |= device.poll();
+        }
+        if changed {
+            self.version += 1;
+        }
+    }
+
+    /// Makes the sockets of the uarts.
+    fn open_wires(&mut self, dir: &std::path::Path) {
+        for (port, uart) in self.uart.iter_mut() {
+            match crate::uart::Wire::open(dir, *port as i32, uart.inbox.clone(), uart.rx) {
+                Ok(wire) => uart.wire = Some(wire),
+                Err(e) => log::error!("uart{port}.sock: {e}"),
             }
         }
     }
@@ -528,6 +724,130 @@ impl State {
             // is the only thing that keeps it from being high)
             Mode::OpenDrain => p.level && p.driven.unwrap_or(p.pull != Pull::Down),
         })
+    }
+
+    /// "^uart<port>=<payload>" from another instance: the bytes arrive at the uart. Refused where
+    /// there is no such uart.
+    pub fn uart_receive(&mut self, port: VMAtom, bytes: &[u8]) -> Result<(), Refused> {
+        let uart = self.uart.get(&port).ok_or(Refused::NotAnInput)?;
+        // a uart that has no rx pin takes nothing
+        if !uart.rx {
+            return Err(Refused::WrongValue);
+        }
+        crate::uart::lock(&uart.inbox).push(bytes);
+        self.version += 1;
+        Ok(())
+    }
+
+    fn uart_ready(&mut self, port: VMAtom) -> Result<&mut Uart, ()> {
+        self.uart.get_mut(&port).filter(|u| u.baud > 0).ok_or(())
+    }
+
+    fn uart_rx(&mut self, port: VMAtom) -> Result<&mut Uart, ()> {
+        self.uart_ready(port).and_then(|u| if u.rx { Ok(u) } else { Err(()) })
+    }
+
+    fn uart_tx(&mut self, port: VMAtom) -> Result<&mut Uart, ()> {
+        self.uart_ready(port).and_then(|u| if u.tx { Ok(u) } else { Err(()) })
+    }
+
+    /// `uart_setup`: the baud rate is given divided by 10; the config is bits 0-1 data bits,
+    /// bits 2-3 parity (0 to 2), bit 4 two stop bits.
+    pub fn uart_setup(&mut self, port: VMAtom, baud: VMAtom, config: VMAtom) -> Result<(), ()> {
+        if baud <= 0 || !(0..0x20).contains(&config) || (config >> 2) & 3 == 3 {
+            return Err(());
+        }
+        self.uart.get_mut(&port).ok_or(())?.baud = baud as u32 * 10;
+        self.version += 1;
+        Ok(())
+    }
+
+    /// `uart_available`
+    pub fn uart_available(&mut self, port: VMAtom) -> Result<VMAtom, ()> {
+        let uart = self.uart_rx(port)?;
+        let waiting = crate::uart::lock(&uart.inbox).queue.len();
+        Ok(waiting.min(VMAtom::MAX as usize) as VMAtom)
+    }
+
+    /// Takes up to `max` received bytes.
+    pub fn uart_take(&mut self, port: VMAtom, max: usize) -> Result<Vec<u8>, ()> {
+        let uart = self.uart_rx(port)?;
+        let mut inbox = crate::uart::lock(&uart.inbox);
+        let count = max.min(inbox.queue.len());
+        let bytes: Vec<u8> = inbox.queue.drain(..count).collect();
+        drop(inbox);
+        self.version += 1;
+        Ok(bytes)
+    }
+
+    /// Sends bytes out of the uart: to the clients of its socket, and to what it is connected to.
+    pub fn uart_send(&mut self, port: VMAtom, bytes: &[u8]) -> Result<(), ()> {
+        if bytes.is_empty() {
+            return self.uart_tx(port).map(|_| ());
+        }
+        let uart = self.uart_tx(port)?;
+        uart.sent += bytes.len() as u64;
+        if let Some(wire) = &uart.wire {
+            wire.send(bytes);
+        }
+        self.version += 1;
+        for p in self.peripherals.iter().filter(|p| p.kind == Kind::Uart && p.pin == port) {
+            let Some((target, pin)) = p.connect.as_deref().and_then(|c| crate::link::parse(c).ok()) else { continue };
+            if let Some(links) = &self.links {
+                let _ = links.send(crate::link::Message { target, pin, value: crate::link::Value::Uart(bytes.to_vec()) });
+            }
+        }
+        Ok(())
+    }
+
+    /// What the window shows of a uart: port, baud rate, bytes sent and received.
+    pub fn uart_of(&self, index: usize) -> Option<(VMAtom, u32, Option<u64>, Option<u64>)> {
+        let p = &self.peripherals[index];
+        let uart = self.uart.get(&p.pin).filter(|_| p.kind == Kind::Uart)?;
+        Some((p.pin, uart.baud, uart.tx.then_some(uart.sent), uart.rx.then(|| crate::uart::lock(&uart.inbox).received)))
+    }
+
+    /// What changed in the state, and what arrived over the wires, for the window to draw again.
+    pub fn changes(&self) -> u64 {
+        self.version + self.uart.values().map(|u| crate::uart::lock(&u.inbox).received).sum::<u64>()
+    }
+
+    /// `i2c_setup`: the bus runs at `speed` kHz from now on.
+    pub fn i2c_setup(&mut self, port: VMAtom, speed: VMAtom) -> Result<(), ()> {
+        if speed <= 0 {
+            return Err(());
+        }
+        *self.i2c_bus.get_mut(&port).ok_or(())? = speed as u32;
+        self.version += 1;
+        Ok(())
+    }
+
+    /// One transfer to the device at `address`: `write` is sent, then `read` bytes are read after a
+    /// repeated start. `Err` is a call a program should not make (a bus that was not set up, an
+    /// address that is not 7 bit); the `Ok` is what the bus did: the bytes read, or the status of
+    /// the transfer, -1 if nothing acknowledged the address and -3 if the device cannot follow the
+    /// speed of the bus.
+    pub fn i2c_transfer(&mut self, port: VMAtom, address: VMAtom, write: &[u8], read: usize) -> Result<Result<Vec<u8>, VMAtom>, ()> {
+        let speed = *self.i2c_bus.get(&port).filter(|s| **s > 0).ok_or(())?;
+        if !(0..128).contains(&address) {
+            return Err(());
+        }
+        let Some((index, device)) = self.i2c.iter_mut().find(|(i, d)| self.peripherals[**i].pin == port && d.address as VMAtom == address) else { return Ok(Err(-1)) };
+        if self.peripherals[*index].baudrate.is_some_and(|max| speed as u64 * 1000 > max as u64) {
+            return Ok(Err(-3));
+        }
+        let before = device.changes;
+        device.write(write);
+        let bytes = device.read(read);
+        if device.changes != before {
+            self.version += 1;
+        }
+        Ok(Ok(bytes))
+    }
+
+    /// What the window shows of an i2c device: the address and the register changes.
+    pub fn i2c_of(&self, index: usize) -> Option<(u8, u64)> {
+        self.i2c.get(&index).map(|d| (d.address, d.changes))
     }
 
     /// `pwm_setup`: the pin outputs at `frequency` Hz with no duty; the frequency it runs at,
@@ -738,6 +1058,217 @@ impl PeripheralInt {
         }
     }
 
+    fn i2c(&mut self, vm: &mut VirtMach, op: VMAtom) {
+        let mut state = lock(&self.shared);
+        // the result of a transfer as the program sees it: the count of bytes, or a negative status
+        let count = |result: Result<Result<Vec<u8>, VMAtom>, ()>, n: usize| result.map(|r| r.map_or_else(|status| status, |_| n as VMAtom));
+        let result: Result<(), ()> = (|| {
+            match op {
+                0 => {
+                    let (port, speed) = (vm.stack_pop(), vm.stack_pop());
+                    state.i2c_setup(port, speed)
+                }
+                1 => {
+                    let (port, device) = (vm.stack_pop(), vm.stack_pop());
+                    let status = count(state.i2c_transfer(port, device, &[], 0), 0);
+                    vm.stack_push(status.unwrap_or(0));
+                    status.map(|_| ())
+                }
+                2 => {
+                    let (port, device, byte) = (vm.stack_pop(), vm.stack_pop(), vm.stack_pop());
+                    let sent = count(state.i2c_transfer(port, device, &[byte as u8], 0), 1);
+                    vm.stack_push(sent.unwrap_or(0));
+                    sent.map(|_| ())
+                }
+                3 => {
+                    let (port, device) = (vm.stack_pop(), vm.stack_pop());
+                    let read = state.i2c_transfer(port, device, &[], 1);
+                    vm.stack_push(read.as_ref().ok().map_or(0, |r| r.as_ref().map_or_else(|status| *status, |b| b[0] as VMAtom)));
+                    read.map(|_| ())
+                }
+                4 => {
+                    let (port, device, register, byte) = (vm.stack_pop(), vm.stack_pop(), vm.stack_pop(), vm.stack_pop());
+                    let sent = count(state.i2c_transfer(port, device, &[register as u8, byte as u8], 0), 2);
+                    vm.stack_push(sent.unwrap_or(0));
+                    sent.map(|_| ())
+                }
+                5 => {
+                    let (port, device, register) = (vm.stack_pop(), vm.stack_pop(), vm.stack_pop());
+                    let read = state.i2c_transfer(port, device, &[register as u8], 1);
+                    vm.stack_push(read.as_ref().ok().map_or(0, |r| r.as_ref().map_or_else(|status| *status, |b| b[0] as VMAtom)));
+                    read.map(|_| ())
+                }
+                10 => {
+                    let (port, device, address, length) = (vm.stack_pop(), vm.stack_pop(), vm.stack_pop(), vm.stack_pop());
+                    if address < 0 || length < 0 || address as usize + length as usize > vm.memory.len() {
+                        return Err(());
+                    }
+                    let bytes: Vec<u8> = vm.memory[address as usize..(address + length) as usize].iter().map(|c| *c as u8).collect();
+                    let sent = count(state.i2c_transfer(port, device, &bytes, 0), bytes.len());
+                    vm.stack_push(sent.unwrap_or(0));
+                    sent.map(|_| ())
+                }
+                11 => {
+                    let (port, device, address, length) = (vm.stack_pop(), vm.stack_pop(), vm.stack_pop(), vm.stack_pop());
+                    if address < 0 || length < 0 || address as usize + length as usize > vm.memory.len() {
+                        return Err(());
+                    }
+                    let read = state.i2c_transfer(port, device, &[], length as usize);
+                    let pushed = match &read {
+                        Ok(Ok(bytes)) => {
+                            for (i, b) in bytes.iter().enumerate() {
+                                vm.memory[address as usize + i] = *b as VMAtom;
+                            }
+                            bytes.len() as VMAtom
+                        }
+                        Ok(Err(status)) => *status,
+                        Err(()) => 0,
+                    };
+                    vm.stack_push(pushed);
+                    read.map(|_| ())
+                }
+                12 => {
+                    let (port, device, source, start, length) = (vm.stack_pop(), vm.stack_pop(), vm.stack_pop() as u8, vm.stack_pop(), vm.stack_pop());
+                    let bin = vm.get_bin(source).to_vec();
+                    if start < 0 || length < 0 || start as usize + length as usize > bin.len() {
+                        return Err(());
+                    }
+                    let bytes = &bin[start as usize..(start + length) as usize];
+                    let sent = count(state.i2c_transfer(port, device, bytes, 0), bytes.len());
+                    vm.stack_push(sent.unwrap_or(0));
+                    sent.map(|_| ())
+                }
+                13 => {
+                    let (port, device, dest, length) = (vm.stack_pop(), vm.stack_pop(), vm.stack_pop() as u8, vm.stack_pop());
+                    if length < 0 {
+                        return Err(());
+                    }
+                    let read = state.i2c_transfer(port, device, &[], length as usize);
+                    let pushed = match &read {
+                        Ok(Ok(bytes)) => {
+                            vm.set_bin(dest, bytes);
+                            bytes.len() as VMAtom
+                        }
+                        Ok(Err(status)) => *status,
+                        Err(()) => 0,
+                    };
+                    vm.stack_push(pushed);
+                    read.map(|_| ())
+                }
+                14 => {
+                    let (port, device, source, source_length, dest, dest_length) = (vm.stack_pop(), vm.stack_pop(), vm.stack_pop(), vm.stack_pop(), vm.stack_pop(), vm.stack_pop());
+                    let memory = vm.memory.len() as i64;
+                    if source < 0 || source_length < 0 || dest < 0 || dest_length < 0 || source as i64 + source_length as i64 > memory || dest as i64 + dest_length as i64 > memory {
+                        return Err(());
+                    }
+                    let bytes: Vec<u8> = vm.memory[source as usize..(source + source_length) as usize].iter().map(|c| *c as u8).collect();
+                    let read = state.i2c_transfer(port, device, &bytes, dest_length as usize);
+                    let pushed = match &read {
+                        Ok(Ok(bytes)) => {
+                            for (i, b) in bytes.iter().enumerate() {
+                                vm.memory[dest as usize + i] = *b as VMAtom;
+                            }
+                            bytes.len() as VMAtom
+                        }
+                        Ok(Err(status)) => *status,
+                        Err(()) => 0,
+                    };
+                    vm.stack_push(pushed);
+                    read.map(|_| ())
+                }
+                _ => {
+                    vm.error = RuntimeError::UnimplementedInterruptFunc;
+                    Ok(())
+                }
+            }
+        })();
+        if result.is_err() {
+            vm.error = RuntimeError::InterruptError;
+        }
+    }
+
+    fn uart(&mut self, vm: &mut VirtMach, op: VMAtom) {
+        let mut state = lock(&self.shared);
+        let result: Result<(), ()> = (|| {
+            match op {
+                0 => {
+                    let (port, baud, config) = (vm.stack_pop(), vm.stack_pop(), vm.stack_pop());
+                    state.uart_setup(port, baud, config)
+                }
+                1 => {
+                    let available = state.uart_available(vm.stack_pop());
+                    vm.stack_push(available.unwrap_or(0));
+                    available.map(|_| ())
+                }
+                2 => {
+                    let byte = state.uart_take(vm.stack_pop(), 1);
+                    vm.stack_push(byte.as_ref().ok().and_then(|b| b.first()).map_or(-1, |b| *b as VMAtom));
+                    byte.map(|_| ())
+                }
+                3 => {
+                    let (port, byte) = (vm.stack_pop(), vm.stack_pop());
+                    state.uart_send(port, &[byte as u8])
+                }
+                4 => {
+                    let port = vm.stack_pop();
+                    let room = state.uart_tx(port).map(|_| UART_ROOM);
+                    vm.stack_push(room.unwrap_or(0));
+                    room.map(|_| ())
+                }
+                10 => {
+                    let (port, dest, max) = (vm.stack_pop(), vm.stack_pop() as u8, vm.stack_pop());
+                    let bytes = state.uart_take(port, max.max(0) as usize);
+                    vm.stack_push(bytes.as_ref().map_or(0, |b| b.len() as VMAtom));
+                    if let Ok(bytes) = &bytes {
+                        vm.set_bin(dest, bytes);
+                    }
+                    bytes.map(|_| ())
+                }
+                11 => {
+                    let (port, address, max) = (vm.stack_pop(), vm.stack_pop(), vm.stack_pop());
+                    let room = (vm.memory.len() as i64 - address as i64).max(0) as usize;
+                    if address < 0 || max < 0 || room < max as usize {
+                        return Err(());
+                    }
+                    let bytes = state.uart_take(port, max as usize);
+                    vm.stack_push(bytes.as_ref().map_or(0, |b| b.len() as VMAtom));
+                    for (i, b) in bytes.iter().flatten().enumerate() {
+                        vm.memory[address as usize + i] = *b as VMAtom;
+                    }
+                    bytes.map(|_| ())
+                }
+                12 => {
+                    let (port, source, start, length) = (vm.stack_pop(), vm.stack_pop() as u8, vm.stack_pop(), vm.stack_pop());
+                    let bytes = vm.get_bin(source).to_vec();
+                    if start < 0 || length < 0 || start as usize + length as usize > bytes.len() {
+                        return Err(());
+                    }
+                    let part = &bytes[start as usize..start as usize + length as usize];
+                    let sent = state.uart_send(port, part);
+                    vm.stack_push(if sent.is_ok() { length } else { 0 });
+                    sent
+                }
+                13 => {
+                    let (port, address, length) = (vm.stack_pop(), vm.stack_pop(), vm.stack_pop());
+                    if address < 0 || length < 0 || address as usize + length as usize > vm.memory.len() {
+                        return Err(());
+                    }
+                    let bytes: Vec<u8> = vm.memory[address as usize..(address + length) as usize].iter().map(|c| *c as u8).collect();
+                    let sent = state.uart_send(port, &bytes);
+                    vm.stack_push(if sent.is_ok() { length } else { 0 });
+                    sent
+                }
+                _ => {
+                    vm.error = RuntimeError::UnimplementedInterruptFunc;
+                    Ok(())
+                }
+            }
+        })();
+        if result.is_err() {
+            vm.error = RuntimeError::InterruptError;
+        }
+    }
+
     fn adc(&mut self, vm: &mut VirtMach, op: VMAtom) {
         let mut state = lock(&self.shared);
         let push = |vm: &mut VirtMach, value: Result<VMAtom, ()>| {
@@ -823,6 +1354,8 @@ impl SoftInterrupt for PeripheralInt {
             periph::GPIO..periph::PWM => self.gpio(vm, op - periph::GPIO),
             periph::PWM..periph::ADC => self.pwm(vm, op - periph::PWM),
             periph::ADC..periph::UART => self.adc(vm, op - periph::ADC),
+            periph::UART..periph::I2C => self.uart(vm, op - periph::UART),
+            periph::I2C.. => self.i2c(vm, op - periph::I2C),
             _ => vm.error = RuntimeError::UnimplementedInterruptFunc,
         }
     }
@@ -1175,5 +1708,77 @@ mod tests {
         assert_eq!(s.pwm_of(0), Some(Pwm { frequency: 100, duty: 0.0 }));
         assert!(State::parse(r#"{"peripherals":[{"type":"led","pin":9,"value":50}]}"#).is_err());
         assert!(State::parse(r#"{"peripherals":[{"type":"pwm","pin":9,"bits":8}]}"#).is_err());
+    }
+
+    #[test]
+    fn a_uart_receives_and_sends_bytes() {
+        let mut s = State::parse(r#"{"peripherals":[{"type":"uart","pin":1,"tx":10,"rx":11,"connect":"a.0"},{"type":"adc","pin":2}]}"#).unwrap();
+        assert!(s.uart_available(1).is_err() && s.uart_send(1, b"x").is_err(), "set up first");
+        assert!(s.uart_setup(1, 0, 0).is_err() && s.uart_setup(1, 11520, 12).is_err() && s.uart_setup(1, 11520, 32).is_err() && s.uart_setup(2, 11520, 0).is_err());
+        assert!(s.uart_setup(1, 11520, 0).is_ok());
+        assert_eq!(s.uart_of(0), Some((1, 115200, Some(0), Some(0))));
+        assert_eq!(s.uart_receive(1, b"abc"), Ok(()));
+        assert_eq!(s.uart_receive(0, b"abc"), Err(Refused::NotAnInput));
+        assert_eq!(s.uart_available(1), Ok(3));
+        assert_eq!(s.uart_take(1, 2), Ok(b"ab".to_vec()));
+        assert_eq!(s.uart_take(1, 9), Ok(b"c".to_vec()));
+        assert_eq!(s.uart_take(1, 9), Ok(vec![]));
+        assert!(s.uart_send(1, b"hello").is_ok());
+        assert_eq!(s.uart_of(0), Some((1, 115200, Some(5), Some(3))));
+        // one that only sends, and one that only receives
+        let mut s = State::parse(r#"{"peripherals":[{"type":"uart","port":0,"tx":4,"connect":"a.0"},{"type":"uart","port":1,"rx":5,"tx":null}]}"#).unwrap();
+        s.uart_setup(0, 960, 0).unwrap();
+        s.uart_setup(1, 960, 0).unwrap();
+        assert_eq!(s.uart_receive(0, b"x"), Err(Refused::WrongValue));
+        assert!(s.uart_available(0).is_err() && s.uart_take(0, 1).is_err() && s.uart_send(0, b"x").is_ok());
+        assert_eq!(s.uart_receive(1, b"x"), Ok(()));
+        assert!(s.uart_send(1, b"x").is_err() && s.uart_tx(1).is_err() && s.uart_available(1) == Ok(1));
+        assert_eq!(s.uart_of(0), Some((0, 9600, Some(1), None)));
+        assert_eq!(s.uart_of(1), Some((1, 9600, None, Some(1))));
+        // it has one of them, and they are pins of its own
+        for bad in [r#"{"type":"uart","port":0}"#, r#"{"type":"uart","port":0,"tx":3,"rx":3}"#, r#"{"type":"uart","port":0,"tx":-1}"#, r#"{"type":"led","pin":1,"tx":2}"#, r#"{"type":"uart","port":0,"tx":4},{"type":"led","pin":4}"#, r#"{"type":"uart","port":0,"tx":4},{"type":"uart","port":1,"rx":4}"#] {
+            assert!(State::parse(&format!(r#"{{"peripherals":[{bad}]}}"#)).is_err(), "{bad}");
+        }
+        assert!(State::parse(r#"{"peripherals":[{"type":"uart","pin":1,"tx":3},{"type":"uart","pin":1,"tx":4}]}"#).is_err());
+        assert!(State::parse(r#"{"peripherals":[{"type":"uart","pin":1,"tx":3,"value":5}]}"#).is_err());
+    }
+
+    #[test]
+    fn i2c_devices_answer_on_their_bus() {
+        let mut s = State::parse(r#"{"peripherals":[
+            { "type": "i2c", "port": 0, "address": 72, "sda": 4, "scl": 5, "registers": { "0": 2, "0x10": 7 } },
+            { "type": "i2c", "port": 0, "i2c_address": 80, "baudrate": 100000 },
+            { "type": "i2c", "port": 1, "address": 72 },
+            { "type": "led", "pin": 9 }
+        ]}"#).unwrap();
+        assert!(s.i2c_transfer(0, 72, &[], 0).is_err(), "set up first");
+        assert!(s.i2c_setup(2, 100).is_err() && s.i2c_setup(0, 0).is_err());
+        s.i2c_setup(0, 400).unwrap();
+        assert_eq!(s.i2c_transfer(0, 72, &[], 0), Ok(Ok(vec![])), "probe");
+        assert_eq!(s.i2c_transfer(0, 73, &[], 0), Ok(Err(-1)));
+        assert!(s.i2c_transfer(0, 200, &[], 0).is_err());
+        assert_eq!(s.i2c_transfer(0, 72, &[0], 2), Ok(Ok(vec![2, 0])));
+        assert_eq!(s.i2c_transfer(0, 72, &[0x10, 9, 8], 0), Ok(Ok(vec![])));
+        assert_eq!(s.i2c_transfer(0, 72, &[0x10], 2), Ok(Ok(vec![9, 8])));
+        assert_eq!(s.i2c_of(0), Some((72, 2)));
+        // the other bus has its own device of that address, and the slow one does not follow 400 kHz
+        assert_eq!(s.i2c_transfer(1, 72, &[0], 1), Err(()), "bus 1 is not set up");
+        assert_eq!(s.i2c_transfer(0, 80, &[], 0), Ok(Err(-3)));
+        s.i2c_setup(0, 100).unwrap();
+        assert_eq!(s.i2c_transfer(0, 80, &[], 0), Ok(Ok(vec![])));
+        for bad in [
+            r#"{"type":"i2c","port":0}"#,
+            r#"{"type":"i2c","port":0,"address":128}"#,
+            r#"{"type":"i2c","port":0,"address":1,"registers":{"256":1}}"#,
+            r#"{"type":"i2c","port":0,"address":1,"registers":{"1":256}}"#,
+            r#"{"type":"i2c","port":0,"address":1,"sda":2,"scl":2}"#,
+            r#"{"type":"i2c","port":0,"address":1},{"type":"i2c","port":0,"address":1}"#,
+            r#"{"type":"i2c","port":0,"address":1,"sda":2},{"type":"i2c","port":0,"address":2,"sda":3}"#,
+            r#"{"type":"i2c","port":0,"address":1,"sda":2},{"type":"led","pin":2}"#,
+            r#"{"type":"i2c","port":0,"address":1,"sda":2},{"type":"uart","port":0,"tx":2}"#,
+            r#"{"type":"led","pin":1,"address":2}"#,
+        ] {
+            assert!(State::parse(&format!(r#"{{"peripherals":[{bad}]}}"#)).is_err(), "{bad}");
+        }
     }
 }

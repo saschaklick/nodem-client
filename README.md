@@ -116,7 +116,7 @@ that `peripherals.json` describes: `<conf>/<id>/peripherals.json` of the instanc
 
 | field | |
 |---|---|
-| `type` | `led` (a digital output), `button` (a digital input, high while pressed), `switch` (an input that stays where it is put), `pwm` (a pin a program drives with `pwm_*`: the window shows the duty cycle in percent and the frequency under it) or `adc` (an analog input for `adc_*`, set with a click, drag or the wheel on its tile: shown in percent of the supply) |
+| `type` | `led` (a digital output), `button` (a digital input, high while pressed), `switch` (an input that stays where it is put), `pwm` (a pin a program drives with `pwm_*`: the window shows the duty cycle in percent and the frequency under it), `adc` (an analog input for `adc_*`, set with a click, drag or the wheel on its tile: shown in percent of the supply), `i2c` (a device on an i2c bus: `port` is the bus, `address` (or `i2c_address`) its 7 bit address, `registers` what its registers start as, like `{ "0": 2, "0x10": 255 }` (the others are 0), `sda` and `scl` the pins of the bus, `baudrate` the bus speed in Hz it keeps up with, a faster bus gets a bus error (-3); the tile shows the address and `CHG`, the number of register changes) or `uart` (a serial port for `uart_*`: `port` is its number, `tx` and `rx` the pins it sends and receives on, one of them can be left out or `null` for a uart that only receives or only sends, and no other peripheral can have them; one tile with `<port>:<baud rate>` and under it, one line each, the bytes sent `TX` and received `RX`) |
 | `pin` | the pin number programs address it by (`gpio_setup`, `gpio_write`, `gpio_read`, the `*_mask` functions: port p holds the pins p * 16 to p * 16 + 15) |
 | `label` | the text of its tile (default `LED 4`, `Button 5`, ...) |
 | `color` | `#rrggbb` of a led (default red) |
@@ -124,14 +124,26 @@ that `peripherals.json` describes: `<conf>/<id>/peripherals.json` of the instanc
 | `position` | `[column, row]` of its tile in the grid, counted from 0 (up to 31). Optional: a peripheral without one is placed right of the previous one, or at the start of the next row where `columns` ends; one after a positioned peripheral continues from there. Two peripherals cannot share a tile, and the window is as large as the grid they fill |
 | `active_low` | the level is the other way round: a button or switch pulls its pin low, a led lights when it is driven low |
 | `value`, `bits` | `value`: the percent an `adc` starts at (of the supply voltage), or the duty cycle a `pwm` shows until a program sets it up (0); `bits`: the resolution of an `adc`'s converter, 1 to 15 bits (12) |
-| `connect` | `"<instance>.<pin>"`, on a button or switch: the level of the input is sent to that pin of another instance (its id or `device_name`) at the start and whenever it changes, as `^<pin>=<0\|1>` over its local socket; it is delivered once that instance is up. On a `pwm` the duty cycle is sent instead, as `^pwm<pin>=<value>,<hz>` with the value from 0 to 32768 (2^15, the whole period); an `adc` on that pin there takes it as its voltage. The instance answers `^0`, or `^1` if the command is malformed, `^2` if the pin is no input there, `^3` if the pin is an input that does not take that kind of value (a level for an adc, a pwm value for a button or switch) |
+| `connect` | `"<instance>.<pin>"`, on a button or switch: the level of the input is sent to that pin of another instance (its id or `device_name`) at the start and whenever it changes, as `^<pin>=<0\|1>` over its local socket; it is delivered once that instance is up. On a `pwm` the duty cycle is sent instead, as `^pwm<pin>=<value>,<hz>` with the value from 0 to 32768 (2^15, the whole period); an `adc` on that pin there takes it as its voltage. On a `uart` the bytes the program sends go to uart `<pin>` there as `^uart<pin>=<payload>` (ASCII; `\\`, `\n`, `\r` and `\xHH` stand for what is not printable); they arrive in its receive buffer, `^2` if it has no such uart, `^3` if the uart has no rx pin. The instance answers `^0`, or `^1` if the command is malformed, `^2` if the pin is no input there, `^3` if the pin is an input that does not take that kind of value (a level for an adc, a pwm value for a button or switch) |
 | `columns`, `rows` | (top level, both optional) the size of the grid the peripherals are sorted into, in the order of the list: one of them gives the other, both have to hold them all, none makes the grid about square |
 
 A pin that no peripheral names is an error for a program (`InterruptError`), as a pin the firmware does not
 allow is. A led lights while its pin is an output (or, for `gpio_setup` mode 2, an open drain pulled low
 with `active_low`) at the level that lights it; an input pin reads what the button or switch makes of it,
-else what its pull says. `gpio_read` of an output returns the level written. Only the gpio functions
-exist so far; pwm, uart and i2c answer `UnimplementedInterruptFunc`.
+else what its pull says. `gpio_read` of an output returns the level written. The gpio, pwm, adc and uart functions
+exist; all of `i2c_*` exist, with the VM as the controller.
+
+While an instance with a `uart` runs, `<conf>/<id>/uart<port>.sock` (a local socket, `uart0.sock` for port 0) is its wire: everything a program sends is written to the clients connected to it, and what they write can be read by the program (`uart_read*`, up to 4096 bytes wait). The file is made at the start and removed when the instance ends.
+
+The registers of each `i2c` device are also kept in `<conf>/<id>/i2c<port>-0x<address>.toml`, made at the start from `registers` (an existing file is read instead and wins):
+
+```toml
+[registers]
+0 = 2
+0x10 = 255
+```
+
+The file is watched: when it is edited the registers are reloaded (those it does not name become 0, a file with an error is ignored until it is fixed), and when a program writes registers the file is updated. A device has a register pointer like most chips do: the first byte of a write sets it, further bytes are stored from there, and the pointer moves on with every byte written or read.
 
 The menu entry **Peripherals** (shown when there are peripherals), or the command `#peripherals`, opens a
 window of its own with a tile for each (`-p` / `--peripherals` opens it at start): a led shows its state, a button is held down with the mouse, a

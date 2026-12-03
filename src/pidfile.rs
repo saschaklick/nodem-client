@@ -73,6 +73,16 @@ impl Drop for PidFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.listen_path);
         let _ = fs::remove_file(&self.pid_path);
+        // uart sockets that a crash or a signal kept from cleaning up after themselves
+        if let Some(dir) = self.pid_path.parent() {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("uart") && name.ends_with(".sock") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 }
 

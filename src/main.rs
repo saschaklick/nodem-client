@@ -22,6 +22,10 @@ mod int_periph;
 mod peripherals_view;
 #[cfg(feature = "peripherals")]
 mod link;
+#[cfg(feature = "peripherals")]
+mod uart;
+#[cfg(feature = "peripherals")]
+mod i2c;
 mod transport;
 
 use std::io::Write;

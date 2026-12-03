@@ -20,7 +20,7 @@ vm = ["nodem-rs/vm"]
 sdl2 = ["dep:sdl2"]
 # Simulated peripherals for the VM's periph interrupt (periph.json): digital inputs and outputs, shown in a
 # window of their own (needs sdl2 for that) opened with the menu entry Peripherals
-peripherals = ["vm", "dep:serde", "dep:serde_json"]
+peripherals = ["vm", "dep:serde", "dep:serde_json", "dep:toml"]
 
 [dependencies]
 crossterm = "0.29.0"
@@ -32,6 +32,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 sdl2 = { version = "0.37", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
+toml = { version = "0.9", optional = true }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 
 [build-dependencies]

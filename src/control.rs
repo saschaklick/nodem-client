@@ -193,6 +193,24 @@ impl ClientControl {
             Err(crate::int_periph::Refused::NotAnInput) => NOT_AN_INPUT,
             Err(crate::int_periph::Refused::WrongValue) => WRONG_VALUE,
         };
+        if let Some(args) = args.strip_prefix("uart") {
+            // the payload is kept as it is: no trimming
+            let parsed = args.split_once('=').and_then(|(port, payload)| Some((port.trim().parse::<i32>().ok().filter(|p| *p >= 0)?, crate::link::unescape(payload)?)));
+            let Some((_port, _bytes)) = parsed else { return MALFORMED };
+            #[cfg(feature = "peripherals")]
+            return match &self.peripherals {
+                Some(shared) => {
+                    let result = crate::int_periph::lock(shared).uart_receive(_port as _, &_bytes);
+                    if result.is_ok() {
+                        log::info!("^uart{_port}: {} bytes", _bytes.len());
+                    }
+                    code(result)
+                }
+                None => NOT_AN_INPUT,
+            };
+            #[cfg(not(feature = "peripherals"))]
+            return NO_INPUT;
+        }
         if let Some(args) = args.strip_prefix("pwm") {
             let parsed = args.split_once('=').and_then(|(pin, value)| {
                 let (duty, hz) = value.split_once(',')?;

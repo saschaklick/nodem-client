@@ -24,12 +24,63 @@ const ANSWER: Duration = Duration::from_secs(2);
 pub const PWM_MAX: i64 = 1 << 15;
 
 /// What is told about a pin of another instance.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     /// The level of an input.
     Level(bool),
     /// A pwm: the duty cycle, 0 to 1, and the frequency in Hz (0 while it is stopped).
     Pwm { duty: f64, hz: u32 },
+    /// Bytes a uart sent.
+    Uart(Vec<u8>),
+}
+
+/// The most bytes of a uart that go into one command.
+const UART_CHUNK: usize = 128;
+
+/// Bytes as the ASCII payload of a `^uart` command: `\\`, `\n` and `\r` are escaped, anything else
+/// that is not printable (and a space at either end) is `\xHH`.
+pub fn escape(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (i, b) in bytes.iter().enumerate() {
+        match *b {
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b' ' if i == 0 || i + 1 == bytes.len() => out.push_str("\\x20"),
+            0x20..=0x7e => out.push(*b as char),
+            b => out.push_str(&format!("\\x{b:02x}")),
+        }
+    }
+    out
+}
+
+/// The bytes of a payload made by `escape`; none if it is not ASCII or has a bad escape.
+pub fn unescape(text: &str) -> Option<Vec<u8>> {
+    if !text.is_ascii() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        match bytes.get(i + 1)? {
+            b'\\' => { out.push(b'\\'); i += 2 }
+            b'n' => { out.push(b'\n'); i += 2 }
+            b'r' => { out.push(b'\r'); i += 2 }
+            b'x' => {
+                let hex = text.get(i + 2..i + 4)?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 4;
+            }
+            _ => return None,
+        };
+    }
+    Some(out)
 }
 
 impl Value {
@@ -38,6 +89,7 @@ impl Value {
         match self {
             Value::Level(level) => format!("^{pin}={}", *level as u8),
             Value::Pwm { duty, hz } => format!("^pwm{pin}={},{hz}", (duty.clamp(0.0, 1.0) * PWM_MAX as f64).round() as i64),
+            Value::Uart(bytes) => format!("^uart{pin}={}", escape(bytes)),
         }
     }
 }
@@ -114,19 +166,44 @@ pub fn start(conf: PathBuf) -> Sender<Message> {
         let mut wanted: BTreeMap<(String, i32), (Value, bool)> = BTreeMap::new();
         let mut warned: BTreeMap<(String, i32), bool> = BTreeMap::new();
         loop {
+            // bytes of uarts are a stream: all of them, in order, and tried once
+            let mut streams: Vec<Message> = Vec::new();
+            let mut take = |message: Message, wanted: &mut BTreeMap<(String, i32), (Value, bool)>| match message.value {
+                Value::Uart(bytes) => match streams.last_mut() {
+                    Some(Message { target, pin, value: Value::Uart(last) }) if *target == message.target && *pin == message.pin && last.len() + bytes.len() <= UART_CHUNK => last.extend(bytes),
+                    _ => streams.push(Message { value: Value::Uart(bytes), ..message }),
+                },
+                value => {
+                    wanted.insert((message.target, message.pin), (value, false));
+                }
+            };
             match rx.recv_timeout(RETRY) {
                 Ok(message) => {
-                    wanted.insert((message.target, message.pin), (message.value, false));
+                    take(message, &mut wanted);
                     // whatever else is waiting is there already: the latest level counts
                     while let Ok(message) = rx.try_recv() {
-                        wanted.insert((message.target, message.pin), (message.value, false));
+                        take(message, &mut wanted);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+            for message in streams {
+                let key = (message.target.clone(), message.pin);
+                match deliver(&conf, &message) {
+                    Ok(0) => {
+                        warned.remove(&key);
+                    }
+                    Ok(code) => log::warn!("{}.{}: refused uart data (^{code})", message.target, message.pin),
+                    Err(e) => {
+                        if !warned.insert(key, true).unwrap_or(false) {
+                            log::warn!("{}.{}: uart data not delivered ({e}), dropped", message.target, message.pin);
+                        }
+                    }
+                }
+            }
             for ((target, pin), (value, delivered)) in wanted.iter_mut().filter(|(_, (_, delivered))| !delivered) {
-                let message = Message { target: target.clone(), pin: *pin, value: *value };
+                let message = Message { target: target.clone(), pin: *pin, value: value.clone() };
                 let key = (target.clone(), *pin);
                 match deliver(&conf, &message) {
                     Ok(0) => {
@@ -161,6 +238,19 @@ mod tests {
         assert_eq!(Value::Pwm { duty: 1.0 / 3.0, hz: 50 }.command(2), "^pwm2=10923,50");
         assert_eq!(Value::Pwm { duty: 0.0, hz: 0 }.command(7), "^pwm7=0,0");
         assert_eq!(Value::Pwm { duty: 3.0, hz: 1 }.command(7), "^pwm7=32768,1");
+        assert_eq!(Value::Uart(b"hi there".to_vec()).command(0), "^uart0=hi there");
+    }
+
+    #[test]
+    fn uart_bytes_survive_the_escaping() {
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(super::unescape(&super::escape(&all)), Some(all));
+        assert_eq!(super::unescape(&super::escape(b" a b ")), Some(b" a b ".to_vec()));
+        assert_eq!(super::escape(b"a\r\n\\"), "a\\r\\n\\\\");
+        assert!(super::escape(&[0x80, 7, b' ']).is_ascii());
+        for bad in ["\\q", "\\", "\\x4", "\\xzz", "é"] {
+            assert_eq!(super::unescape(bad), None, "{bad}");
+        }
     }
 
     #[test]

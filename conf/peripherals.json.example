@@ -7,6 +7,8 @@
     { "type": "button", "pin": 8, "label": "Start", "key": "Enter" },
     { "type": "switch", "pin": 6, "label": "Mode", "position": [2, 1] },
     { "type": "pwm",    "pin": 9, "label": "Fan", "connect": "DEVICE_NAME.2" },
-    { "type": "adc",    "pin": 2, "label": "Pot", "value": 50 }
+    { "type": "adc",    "pin": 2, "label": "Pot", "value": 50 },
+    { "type": "uart",   "port": 0, "tx": 16, "rx": 17, "label": "Serial" },
+    { "type": "i2c",    "port": 0, "address": 72, "sda": 21, "scl": 22, "baudrate": 400000, "registers": { "0": 2, "1": 0 } }
   ]
 }

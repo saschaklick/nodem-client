@@ -1,0 +1,12 @@
+{
+  "columns": 3,
+  "peripherals": [
+    { "type": "led",    "pin": 4, "label": "Status", "color": "#00ff00" },
+    { "type": "led",    "pin": 7, "label": "Alarm",  "color": "#ff3030", "active_low": true },
+    { "type": "button", "pin": 5, "label": "Boot", "key": "Space" },
+    { "type": "button", "pin": 8, "label": "Start", "key": "Enter" },
+    { "type": "switch", "pin": 6, "label": "Mode", "position": [2, 1] },
+    { "type": "pwm",    "pin": 9, "label": "Fan", "connect": "DEVICE_NAME.2" },
+    { "type": "adc",    "pin": 2, "label": "Pot", "value": 50 }
+  ]
+}

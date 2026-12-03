@@ -300,7 +300,7 @@ mod window {
     /// The window icon: 128x128 RGBA, rendered from assets/nodem-client.svg (assets/make-icons.sh).
     const ICON: &[u8] = include_bytes!("../assets/icon-128.rgba");
 
-    fn set_icon(window: &mut Window) {
+    pub fn set_icon(window: &mut Window) {
         let mut pixels = ICON.to_vec();
         if let Ok(icon) = Surface::from_data(&mut pixels, 128, 128, 128 * 4, PixelFormatEnum::RGBA32) {
             window.set_icon(icon);
@@ -334,6 +334,14 @@ mod window {
         /// The window title: the name of the instance.
         title: String,
         colors: Colors,
+        /// The window of the simulated peripherals, while it is open, and what it shows.
+        #[cfg(feature = "peripherals")]
+        peripherals_view: Option<crate::peripherals_view::PeripheralsView>,
+        #[cfg(feature = "peripherals")]
+        peripherals: Option<crate::int_periph::Shared>,
+        /// Where the window of the peripherals goes, and was left.
+        #[cfg(feature = "peripherals")]
+        peripherals_place: Option<crate::config::Place>,
         /// The color of the window outside of what the surface is drawn on.
         outside: [u8; 3],
         drag: Option<Drag>,
@@ -387,7 +395,7 @@ mod window {
             let pump = sdl.event_pump()?;
             let move_cursor = Cursor::from_system(SystemCursor::SizeAll).ok();
             let arrow_cursor = Cursor::from_system(SystemCursor::Arrow).ok();
-            Ok(Self { window, title: title.to_string(), colors: Colors::default(), outside: [16, 16, 16], drag: None, menu: None, menu_driver: MenuDriver::default(), overlay: None, fps_frames: 0, fps_since: Instant::now(), fps: None, text: None, shown: Shown { stale: true, ..Shown::default() }, scratch: Scratch::default(), info: Info::default(), status: true, view: None, picked: None, focus_lost: None, cursor_hide_at: None, moved: None, quiet_until: Instant::now() + SETTLE, move_cursor, arrow_cursor, pump, video, scale, output: output.clone(), size, image: Vec::new(), sdl })
+            Ok(Self { window, title: title.to_string(), colors: Colors::default(), #[cfg(feature = "peripherals")] peripherals_view: None, #[cfg(feature = "peripherals")] peripherals: None, #[cfg(feature = "peripherals")] peripherals_place: None, outside: [16, 16, 16], drag: None, menu: None, menu_driver: MenuDriver::default(), overlay: None, fps_frames: 0, fps_since: Instant::now(), fps: None, text: None, shown: Shown { stale: true, ..Shown::default() }, scratch: Scratch::default(), info: Info::default(), status: true, view: None, picked: None, focus_lost: None, cursor_hide_at: None, moved: None, quiet_until: Instant::now() + SETTLE, move_cursor, arrow_cursor, pump, video, scale, output: output.clone(), size, image: Vec::new(), sdl })
         }
 
         fn build(sdl: &sdl2::Sdl, video: &VideoSubsystem, title: &str, output: &OutputConfig, scale: u32, size: (u16, u16)) -> Result<Window, String> {
@@ -519,6 +527,56 @@ mod window {
             self.fps = None;
         }
 
+        /// What the window of the peripherals shows: a restart describes them anew.
+        #[cfg(feature = "peripherals")]
+        pub fn set_peripherals(&mut self, shared: Option<crate::int_periph::Shared>) {
+            match (&mut self.peripherals_view, &shared) {
+                (Some(view), Some(shared)) => view.set_shared(shared.clone()),
+                (Some(_), None) => self.peripherals_view = None,
+                _ => {}
+            }
+            self.peripherals = shared;
+        }
+
+        /// Opens the window of the peripherals, or brings it to the front.
+        #[cfg(feature = "peripherals")]
+        pub fn open_peripherals(&mut self) {
+            if let Some(view) = &mut self.peripherals_view {
+                view.raise();
+                return;
+            }
+            let Some(shared) = self.peripherals.clone() else {
+                log::warn!("there are no peripherals to show");
+                return;
+            };
+            match crate::peripherals_view::PeripheralsView::open(&self.video, &format!("{} - peripherals", self.title), shared, self.peripherals_place) {
+                Ok(view) => self.peripherals_view = Some(view),
+                Err(e) => log::error!("peripherals window: {e}"),
+            }
+        }
+
+        /// Where the window of the peripherals opens.
+        #[cfg(feature = "peripherals")]
+        pub fn set_peripherals_place(&mut self, place: Option<crate::config::Place>) {
+            self.peripherals_place = place;
+        }
+
+        /// The place of the window of the peripherals, once it has been moved and left there.
+        #[cfg(feature = "peripherals")]
+        pub fn take_peripherals_moved(&mut self) -> Option<crate::config::Place> {
+            let place = self.peripherals_view.as_mut()?.take_moved()?;
+            self.peripherals_place = Some(place);
+            Some(place)
+        }
+
+        /// Draws the window of the peripherals when something about them changed.
+        #[cfg(feature = "peripherals")]
+        pub fn update_peripherals(&mut self) {
+            if let Some(view) = &mut self.peripherals_view {
+                view.draw(&self.pump);
+            }
+        }
+
         /// The color of the window outside of what the surface is drawn on.
         pub fn set_background_color(&mut self, color: [u8; 3]) {
             if color != self.outside {
@@ -591,6 +649,36 @@ mod window {
             let mut moved = false;
             let main_id = self.window.id();
             for event in self.pump.poll_iter() {
+                // keys that press the buttons of the peripherals, whichever window has the keyboard
+                #[cfg(feature = "peripherals")]
+                if let Some(shared) = &self.peripherals {
+                    match &event {
+                        Event::KeyDown { keycode: Some(key), repeat: false, .. } if self.menu.is_none() => {
+                            crate::int_periph::lock(shared).key((*key).into(), true);
+                        }
+                        Event::KeyUp { keycode: Some(key), .. } => {
+                            crate::int_periph::lock(shared).key((*key).into(), false);
+                        }
+                        Event::Window { win_event: WindowEvent::FocusLost, .. } => crate::int_periph::lock(shared).release_keys(),
+                        _ => {}
+                    }
+                }
+                // the window of the peripherals has its own events
+                #[cfg(feature = "peripherals")]
+                if let Some(view) = &mut self.peripherals_view {
+                    if view.event(&event) {
+                        if view.wants_close() {
+                            self.peripherals_view = None;
+                        }
+                        // the cursor is hidden for the whole program in full screen: it is
+                        // shown over this window too, for as long as it moves
+                        if self.output.is_fullscreen() && matches!(event, Event::MouseMotion { .. }) {
+                            self.sdl.mouse().show_cursor(true);
+                            self.cursor_hide_at = Some(Instant::now() + CURSOR_SHOWN);
+                        }
+                        continue;
+                    }
+                }
                 // the window has to be drawn again when it was uncovered, shown or resized
                 if let Event::Window { win_event, window_id, .. } = &event {
                     if *window_id == main_id && matches!(win_event, WindowEvent::Exposed | WindowEvent::Shown | WindowEvent::Restored | WindowEvent::Maximized | WindowEvent::SizeChanged(..) | WindowEvent::Resized(..)) {
@@ -882,6 +970,25 @@ mod window {
 
         pub fn set_background_color(&mut self, _color: [u8; 3]) {}
 
+        #[cfg(feature = "peripherals")]
+        pub fn set_peripherals(&mut self, _shared: Option<crate::int_periph::Shared>) {}
+
+        #[cfg(feature = "peripherals")]
+        pub fn open_peripherals(&mut self) {
+            log::warn!("no window: the peripherals cannot be shown");
+        }
+
+        #[cfg(feature = "peripherals")]
+        pub fn update_peripherals(&mut self) {}
+
+        #[cfg(feature = "peripherals")]
+        pub fn set_peripherals_place(&mut self, _place: Option<crate::config::Place>) {}
+
+        #[cfg(feature = "peripherals")]
+        pub fn take_peripherals_moved(&mut self) -> Option<crate::config::Place> {
+            None
+        }
+
         pub fn count_frame(&mut self) {}
 
         pub fn wants_present(&self) -> bool {
@@ -892,6 +999,8 @@ mod window {
     }
 }
 
+#[cfg(all(feature = "sdl2", feature = "peripherals"))]
+pub use window::set_icon;
 pub use window::{Display, list_screens};
 
 #[cfg(test)]

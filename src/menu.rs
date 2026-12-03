@@ -114,6 +114,8 @@ pub struct Info {
     /// The pages and programs there are, by id and name.
     pub pages: Vec<(u8, String)>,
     pub programs: Vec<(u8, String)>,
+    /// There are simulated peripherals to show (the menu has an entry for them).
+    pub peripherals: bool,
 }
 
 /// A line is a menu row: one line, not wider than this.
@@ -218,6 +220,11 @@ pub fn default_items(screens: &[String], output: &OutputConfig, info: &Info, sta
     items.extend([
         entries_submenu("Pages", &info.pages, |id| format!("page={id}")),
         entries_submenu("Programs", &info.programs, |id| format!("vm.prg={id}\nvm.run")),
+    ]);
+    if info.peripherals {
+        items.push(Item::command("Peripherals", "#peripherals"));
+    }
+    items.extend([
         Item::separator(),
         Item::submenu("Settings", general),
         Item::separator(),
@@ -1187,6 +1194,17 @@ mod tests {
 
         let shown = default_items(&[], &output, &Info::default(), true, Some(Corner::BottomLeft));
         assert_eq!(items_at(&shown, &[3, 4]).iter().map(|i| i.checked).collect::<Vec<_>>(), [false, false, false, true, false]);
+    }
+
+    #[test]
+    fn peripherals_have_an_entry_only_when_there_are_some() {
+        let output = OutputConfig::parse("window:0").unwrap();
+        let without = default_items(&[], &output, &Info::default(), true, None);
+        assert!(without.iter().all(|i| i.label != "Peripherals"));
+        let with = default_items(&[], &output, &Info { peripherals: true, ..Info::default() }, true, None);
+        let labels: Vec<&str> = with.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["Pages", "Programs", "Peripherals", "", "Settings", "", "Quit"]);
+        assert!(matches!(&with[2].kind, Kind::Action(Action::Command(c)) if c == "#peripherals"));
     }
 
     #[test]

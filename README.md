@@ -12,7 +12,7 @@ cargo run --release -- --help
 cargo run --no-default-features --features dom,vm   # headless
 ```
 
-Features: `dom` (pages), `vm` (virtmach, `vm.*` commands, time interrupt) and `sdl2` (window); all on by default.
+Features: `dom` (pages), `vm` (virtmach, `vm.*` commands, time interrupt), `sdl2` (window) and `peripherals` (simulated peripherals for the VM, see below); all on by default.
 The pixel format is set by `--cfg nodem_mode=...` in `.cargo/config.toml` (rgb24, like the nRF).
 
 ## Control interface
@@ -85,7 +85,7 @@ An instance is registered with the cloud (`POST /api/devices/register`, with `cl
 `reg_code` of the defaults) once, under a unique serial; the id the cloud issues names its directory.
 It then connects to `wss://<cloud_host>/ws/device`, where the cloud sends commands and packages.
 
-- `nodem-client --id <ID>` runs that instance, `--register` registers a new one (`--code`, `--name`, `--host` override the defaults).
+- `nodem-client <ID>` runs that instance (several IDs start all of them in the background), `--register` registers a new one (`--code`, `--name`, `--host` override the defaults).
 - Without either: the only instance is started, none registers one, several are an error listing them.
 
 `#reg` and `#host` only store the code/name and host that the next `--register` uses.
@@ -98,3 +98,41 @@ After the intro animation the client shows page 0, or runs program 0 if the pack
 into `icon-128.rgba` (embedded; the icon of every window the client opens), `nodem-client.ico`
 (embedded into the Windows executable by `build.rs`) and `nodem-client.png` (256 px, for desktop
 entries). Run it again after changing the logo.
+
+## Simulated peripherals
+
+With the `peripherals` feature the VM's `periph` interrupt (`gpio_*` functions) talks to peripherals
+that `peripherals.json` describes: `<conf>/<id>/peripherals.json` of the instance, else `<conf>/peripherals.json`
+(see `conf/peripherals.json.example`), read at every start and `#reset`.
+
+```json
+{ "columns": 3,
+  "peripherals": [
+    { "type": "led",    "pin": 4, "label": "Status", "color": "#00ff00" },
+    { "type": "button", "pin": 5, "label": "Boot" },
+    { "type": "switch", "pin": 6, "active_low": true }
+  ] }
+```
+
+| field | |
+|---|---|
+| `type` | `led` (a digital output), `button` (a digital input, high while pressed), `switch` (an input that stays where it is put), `pwm` (a pin a program drives with `pwm_*`: the window shows the duty cycle in percent and the frequency under it) or `adc` (an analog input for `adc_*`, set with a click, drag or the wheel on its tile: shown in percent of the supply) |
+| `pin` | the pin number programs address it by (`gpio_setup`, `gpio_write`, `gpio_read`, the `*_mask` functions: port p holds the pins p * 16 to p * 16 + 15) |
+| `label` | the text of its tile (default `LED 4`, `Button 5`, ...) |
+| `color` | `#rrggbb` of a led (default red) |
+| `key` | (buttons) an SDL key name, such as `Space`, `A`, `F1` or `Left Shift`, or a list of them (`["Space", "Return"]`): the button is pressed while one of the keys is held down (and stays down until the last is let go), whichever of the client's windows has the keyboard (not while the context menu is open). A name SDL does not know is an error |
+| `position` | `[column, row]` of its tile in the grid, counted from 0 (up to 31). Optional: a peripheral without one is placed right of the previous one, or at the start of the next row where `columns` ends; one after a positioned peripheral continues from there. Two peripherals cannot share a tile, and the window is as large as the grid they fill |
+| `active_low` | the level is the other way round: a button or switch pulls its pin low, a led lights when it is driven low |
+| `value`, `bits` | `value`: the percent an `adc` starts at (of the supply voltage), or the duty cycle a `pwm` shows until a program sets it up (0); `bits`: the resolution of an `adc`'s converter, 1 to 15 bits (12) |
+| `connect` | `"<instance>.<pin>"`, on a button or switch: the level of the input is sent to that pin of another instance (its id or `device_name`) at the start and whenever it changes, as `^<pin>=<0\|1>` over its local socket; it is delivered once that instance is up. On a `pwm` the duty cycle is sent instead, as `^pwm<pin>=<value>,<hz>` with the value from 0 to 32768 (2^15, the whole period); an `adc` on that pin there takes it as its voltage. The instance answers `^0`, or `^1` if the command is malformed, `^2` if the pin is no input there, `^3` if the pin is an input that does not take that kind of value (a level for an adc, a pwm value for a button or switch) |
+| `columns`, `rows` | (top level, both optional) the size of the grid the peripherals are sorted into, in the order of the list: one of them gives the other, both have to hold them all, none makes the grid about square |
+
+A pin that no peripheral names is an error for a program (`InterruptError`), as a pin the firmware does not
+allow is. A led lights while its pin is an output (or, for `gpio_setup` mode 2, an open drain pulled low
+with `active_low`) at the level that lights it; an input pin reads what the button or switch makes of it,
+else what its pull says. `gpio_read` of an output returns the level written. Only the gpio functions
+exist so far; pwm, uart and i2c answer `UnimplementedInterruptFunc`.
+
+The menu entry **Peripherals** (shown when there are peripherals), or the command `#peripherals`, opens a
+window of its own with a tile for each (`-p` / `--peripherals` opens it at start): a led shows its state, a button is held down with the mouse, a
+switch flips with a click. Escape or closing the window closes it; the simulation goes on without it.

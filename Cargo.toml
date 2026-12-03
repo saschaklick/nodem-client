@@ -5,18 +5,22 @@ edition = "2024"
 authors = ["Sascha Klick"]
 description = "Desktop client for the nodem UI rendering framework, behaving like the nodem-esp32 / nodem-nrf9151 firmware"
 publish = false
+default-run = "nodem-client"
 
 [lints.rust]
 unexpected_cfgs = { level = "allow", check-cfg = ['cfg(nodem_mode)'] }
 
 [features]
-default = ["dom", "vm", "sdl2"]
+default = ["dom", "vm", "sdl2", "peripherals"]
 # DOM pages (`page=` / `xml=` commands, XML parser)
 dom = ["nodem-rs/dom", "nodem-rs/xml"]
 # virtmach VM (`vm.` commands, programs from packages, time interrupt)
 vm = ["nodem-rs/vm"]
 # SDL2 window. Without it the client runs headless (control interface only).
 sdl2 = ["dep:sdl2"]
+# Simulated peripherals for the VM's periph interrupt (periph.json): digital inputs and outputs, shown in a
+# window of their own (needs sdl2 for that) opened with the menu entry Peripherals
+peripherals = ["vm", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 crossterm = "0.29.0"
@@ -26,6 +30,8 @@ log = "0.4"
 nodem-rs = { path = "../nodem-rs", default-features = false, features = ["std", "alloc", "runtime", "inspect", "ninepatch", "demo", "stencil"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 sdl2 = { version = "0.37", optional = true }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+serde_json = { version = "1.0.154", optional = true }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 
 [build-dependencies]

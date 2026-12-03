@@ -37,6 +37,9 @@ pub struct Device {
     start: Start,
     /// Commands run since `take_activity`: what they changed is shown by the next frame.
     commands: u32,
+    /// The simulated peripherals of `peripherals.json`, if it has one.
+    #[cfg(feature = "peripherals")]
+    peripherals: Option<crate::int_periph::Shared>,
 }
 
 /// Frames the intro of nodem-rs' runtime waits after its logo has scrolled off (RuntimePrivate::INTRO_WAIT).
@@ -56,8 +59,26 @@ impl Device {
             env.set_vm_interrupt(crate::time::INDEX, Box::new(crate::time::Time));
             env.vm_gate = Some(crate::time::gate);
         }
+        #[cfg(feature = "peripherals")]
+        let peripherals = match crate::int_periph::State::load(&control.store) {
+            Ok(Some(shared)) => {
+                env.set_vm_interrupt(crate::int_periph::INDEX, Box::new(crate::int_periph::PeripheralInt::new(shared.clone())));
+                log::info!("{} simulated peripherals", crate::int_periph::lock(&shared).peripherals.len());
+                Some(shared)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                log::error!("no peripherals: {e}");
+                None
+            }
+        };
+        #[cfg(feature = "peripherals")]
+        {
+            control.has_peripherals = peripherals.is_some();
+            control.peripherals = peripherals.clone();
+        }
 
-        let mut device = Self { env, fb, pkg: None, show_start: false, start, commands: 0 };
+        let mut device = Self { env, fb, pkg: None, show_start: false, start, commands: 0, #[cfg(feature = "peripherals")] peripherals };
         // The first frame is nodem's own initialization: it loads the built-in system package
         // as source 0. The stored package is source 1 and has to land after that.
         device.env.run();
@@ -160,7 +181,17 @@ impl Device {
         let programs = Vec::new();
 
         let instance = control.store.dir().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Info { instance, pid: std::process::id(), version: format!("{name} {version} {arch}/{color_mode}"), packages, pages, programs }
+        #[cfg(feature = "peripherals")]
+        let peripherals = self.peripherals.is_some();
+        #[cfg(not(feature = "peripherals"))]
+        let peripherals = false;
+        Info { instance, pid: std::process::id(), version: format!("{name} {version} {arch}/{color_mode}"), packages, pages, programs, peripherals }
+    }
+
+    /// The simulated peripherals, for the window that shows them.
+    #[cfg(feature = "peripherals")]
+    pub fn peripherals(&self) -> Option<crate::int_periph::Shared> {
+        self.peripherals.clone()
     }
 
     /// Period until the next frame, in ms.

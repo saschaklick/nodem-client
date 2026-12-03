@@ -15,6 +15,13 @@ mod time;
 mod pidfile;
 mod attach;
 mod lineedit;
+#[cfg(feature = "peripherals")]
+#[cfg_attr(not(feature = "sdl2"), allow(dead_code))] // the window is what shows the rest
+mod int_periph;
+#[cfg(all(feature = "peripherals", feature = "sdl2"))]
+mod peripherals_view;
+#[cfg(feature = "peripherals")]
+mod link;
 mod transport;
 
 use std::io::Write;
@@ -30,18 +37,18 @@ use store::Store;
 const USAGE: &str = "\
 nodem-client - desktop client for the nodem UI framework
 
-USAGE: nodem-client [OPTIONS]
+USAGE: nodem-client [OPTIONS] [ID...]
 
 An instance is a directory <conf>/<id> (configuration, received package); <id> is what the
 cloud registered the client as. Which one runs:
-  - --id <ID>: that one
+  - <ID>, the last argument, after the options: that one
+  - several IDs: all of them, each in the background (-i cannot stay attached to more than one)
   - --register: a new one, registered with the cloud first
-  - neither: the only one there is; none registers a new one, several ask for --id
+  - none of these: the only one there is; none registers a new one, several ask for an ID
 
 OPTIONS:
       --conf <DIR>      conf dir, holding the defaults (config, int.pkg, *.pem root certificates)
                         and the instances [default: $NODEM_CLIENT_CONF, else conf/ of the source tree]
-      --id <ID>         run the instance <ID>
       --register        register a new instance, even if there are some
       --code <CODE>     registration code [default: reg_code of the conf dir's config]
       --name <NAME>     name to register as [default: device_name of the conf dir's config]
@@ -56,12 +63,15 @@ OPTIONS:
                         instance's configuration: sdl2popup[:<scale>] (borderless windows of their own, 2 window
                         pixels per menu pixel unless given; the default), sdl2[:<scale>] (on the output window, <scale> window pixels per menu
                         pixel, 1 without) or surface (into the nodem surface)
+  -p, --peripherals     open the window of the simulated peripherals (peripherals.json) at start
       --list-screens    list the screens and exit
       --screen <N>      show the surface in full screen on screen N (see --list-screens), instead
                         of the \"output\" of the instance's configuration
   -a, --attach [TARGET] connect to a client that is running and send it the commands typed here
                         (until it ends): TARGET is an instance of the conf dir, a pid, or the path
                         of a device config (or its directory); none: the only instance there is
+  -c, --command <CMD>   send the command to every client that is running (or to the IDs given), print
+                        the answers and end, without attaching; can be given more than once
   -i, --interactive     stay attached to the console and read commands from stdin [default: detach
                         from the console and run in the background]
       --log <LEVEL>     off, error, warn, info, debug or trace [default: info]
@@ -74,7 +84,10 @@ Commands (one per line, answered with \"#<code>\" - 0 is ok): the commands of no
 
 struct Args {
     conf: PathBuf,
-    id: Option<String>,
+    /// The instances to run, the arguments after the options.
+    ids: Vec<String>,
+    /// The arguments before the ids, to start the instances with one by one.
+    options: Vec<String>,
     register: bool,
     code: Option<String>,
     name: Option<String>,
@@ -87,6 +100,10 @@ struct Args {
     list_screens: bool,
     /// --attach: with the target, or without (the only instance there is).
     attach: Option<Option<String>>,
+    /// --command: sent to the running instances, without attaching.
+    commands: Vec<String>,
+    /// Open the window of the simulated peripherals at start.
+    peripherals: bool,
     /// Stay attached to the console and read commands from it.
     interactive: bool,
     /// This is the process that was detached (started by one that was not interactive).
@@ -97,7 +114,8 @@ struct Args {
 fn parse_args() -> Result<Option<Args>, String> {
     let mut args = Args {
         conf: store::default_conf_dir(),
-        id: None,
+        ids: Vec::new(),
+        options: Vec::new(),
         register: false,
         code: None,
         name: None,
@@ -109,17 +127,28 @@ fn parse_args() -> Result<Option<Args>, String> {
         menu: None,
         list_screens: false,
         attach: None,
+        commands: Vec::new(),
+        peripherals: false,
         interactive: false,
         detached: false,
         log: log::LevelFilter::Info,
     };
-    let mut iter = std::env::args().skip(1).peekable();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut iter = raw.iter().cloned().peekable();
     while let Some(arg) = iter.next() {
+        if !arg.starts_with('-') || arg == "-" {
+            // the ids close the arguments
+            let rest: Vec<String> = std::iter::once(arg).chain(iter).collect();
+            if let Some(option) = rest.iter().find(|a| a.starts_with('-') && *a != "-") {
+                return Err(format!("{option}: the options come before the id"));
+            }
+            args.ids = rest;
+            break;
+        }
         let mut value = |name: &str| iter.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
             "--conf" => args.conf = value("--conf")?.into(),
-            "--id" => args.id = Some(value("--id")?),
             "--register" => args.register = true,
             "--code" => args.code = Some(value("--code")?),
             "--name" => args.name = Some(value("--name")?),
@@ -135,18 +164,21 @@ fn parse_args() -> Result<Option<Args>, String> {
             "-s" | "--scale" => {
                 args.scale = value("--scale")?.parse().ok().filter(|s| (1..=64).contains(s)).ok_or("--scale must be 1-64")?
             }
+            "-p" | "--peripherals" => args.peripherals = true,
             "--list-screens" => args.list_screens = true,
             "--screen" => args.screen = Some(value("--screen")?.parse().map_err(|_| "--screen needs a screen number")?),
             "--menu" => args.menu = Some(config::MenuDriver::parse(&value("--menu")?).ok_or("--menu is sdl2popup[:<scale>], sdl2[:<scale>] (1-16) or surface")?),
             "-a" | "--attach" => args.attach = Some(iter.next_if(|next| !next.starts_with('-'))),
+            "-c" | "--command" => args.commands.push(value("--command")?),
             "-i" | "--interactive" => args.interactive = true,
             "--detached" => args.detached = true,
             "--log" => args.log = value("--log")?.parse().map_err(|_| "unknown log level".to_string())?,
             _ => return Err(format!("unknown option {arg}")),
         }
     }
-    if args.register && args.id.is_some() {
-        return Err("--register and --id exclude each other".into());
+    args.options = raw[..raw.len() - args.ids.len()].to_vec();
+    if args.register && !args.ids.is_empty() {
+        return Err("--register and an id exclude each other".into());
     }
     Ok(Some(args))
 }
@@ -166,7 +198,7 @@ impl log::Log for Logger {
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args() {
+    let mut args = match parse_args() {
         Ok(Some(args)) => args,
         Ok(None) => {
             print!("{USAGE}");
@@ -191,6 +223,32 @@ fn main() -> ExitCode {
         };
     }
 
+    // names with wildcards stand for all the instances they match
+    if args.attach.is_none() {
+        let mut ids: Vec<String> = Vec::new();
+        for name in std::mem::take(&mut args.ids) {
+            match store::expand(&args.conf, &name) {
+                Ok(found) => found.into_iter().filter(|id| !ids.contains(id)).collect::<Vec<_>>().into_iter().for_each(|id| ids.push(id)),
+                Err(e) => {
+                    eprintln!("nodem-client: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        args.ids = ids;
+    }
+
+    if !args.commands.is_empty() {
+        return match attach::command(&args.conf, &args.ids, &args.commands) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("nodem-client: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if let Some(target) = &args.attach {
         return match attach::run(&args.conf, target.as_deref()) {
             Ok(()) => ExitCode::SUCCESS,
@@ -201,8 +259,23 @@ fn main() -> ExitCode {
         };
     }
 
+    // in the background there is no console to say why nothing started: say it here
     if !args.interactive && !args.detached {
-        return detach();
+        if let Err(e) = preflight(&args) {
+            eprintln!("nodem-client: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if args.ids.len() > 1 {
+        if args.interactive {
+            eprintln!("nodem-client: warning: -i ignored, nothing is attached because there is more than one id");
+        }
+        let options: Vec<String> = args.options.iter().filter(|o| !matches!(o.as_str(), "-i" | "--interactive")).cloned().collect();
+        return detach(&options, &args.ids);
+    }
+    if !args.interactive && !args.detached {
+        return detach(&args.options, &args.ids);
     }
 
     let _ = log::set_logger(&Logger);
@@ -217,10 +290,29 @@ fn main() -> ExitCode {
     }
 }
 
+/// What is known before an instance is started in the background: that there is one to start.
+fn preflight(args: &Args) -> Result<(), String> {
+    let ids = store::instances(&args.conf);
+    for id in &args.ids {
+        if !ids.contains(id) && !(store::valid_id(id) && args.conf.join(id).is_dir()) {
+            let there = if ids.is_empty() { "there are none".to_string() } else { format!("there are: {}", ids.join(", ")) };
+            return Err(format!("no instance {id:?} in {} ({there}); nothing was started", args.conf.display()));
+        }
+    }
+    if args.ids.is_empty() && !args.register {
+        match ids.len() {
+            0 => eprintln!("nodem-client: warning: no instance in {}, registering a new one", args.conf.display()),
+            1 => {}
+            _ => return Err(format!("{} instances in {}, nothing was started; give one or more as the last argument (or --register for a new one):\n  {}", ids.len(), args.conf.display(), ids.join("\n  "))),
+        }
+    }
+    Ok(())
+}
+
 /// Starts this program again without the console (no stdin/stdout/stderr, a session of its own,
 /// so closing the terminal does not end it) and returns: the way a program goes to the
 /// background. The new process takes the same arguments plus `--detached`.
-fn detach() -> ExitCode {
+fn detach(options: &[String], ids: &[String]) -> ExitCode {
     use std::process::{Command, Stdio};
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
@@ -229,50 +321,67 @@ fn detach() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut command = Command::new(exe);
-    command.args(std::env::args_os().skip(1)).arg("--detached").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe extern "C" {
-            fn setsid() -> i32;
+    // no id: one instance, the one the client picks
+    let ids: Vec<Option<&String>> = if ids.is_empty() { vec![None] } else { ids.iter().map(Some).collect() };
+    // all are started first: waiting for one to be up before the next is started would delay it
+    let mut children = Vec::new();
+    let mut ok = true;
+    for id in ids {
+        let mut command = Command::new(&exe);
+        command.args(options).arg("--detached").args(id).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe extern "C" {
+                fn setsid() -> i32;
+            }
+            // SAFETY: setsid only changes the session of the new process, before it runs the program.
+            unsafe {
+                command.pre_exec(|| {
+                    setsid();
+                    Ok(())
+                });
+            }
         }
-        // SAFETY: setsid only changes the session of the new process, before it runs the program.
-        unsafe {
-            command.pre_exec(|| {
-                setsid();
-                Ok(())
-            });
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            command.creation_flags(0x0000_0008 | 0x0000_0200);
+        }
+        match command.spawn() {
+            Ok(child) => children.push((id.cloned(), child)),
+            Err(e) => {
+                eprintln!("nodem-client: cannot detach: {e}");
+                ok = false;
+            }
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        command.creation_flags(0x0000_0008 | 0x0000_0200);
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            eprintln!("nodem-client: cannot detach: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
     // an instance that cannot start (already running, no such instance, ...) ends at once, and
     // the console it could have said so on is gone: say so here
     let until = Instant::now() + Duration::from_millis(1500);
-    while Instant::now() < until {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                eprintln!("nodem-client: it ended at once ({status}); run it with -i to see why");
-                return ExitCode::FAILURE;
+    let mut waiting = children;
+    while !waiting.is_empty() && Instant::now() < until {
+        let mut still = Vec::new();
+        for (id, mut child) in waiting {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    eprintln!("nodem-client: {}it ended at once ({status}); run it with -i to see why", id.map_or(String::new(), |id| format!("{id}: ")));
+                    ok = false;
+                }
+                Ok(None) => still.push((id, child)),
+                Err(_) => {}
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => break,
+        }
+        waiting = still;
+        if !waiting.is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
-    println!("nodem-client: running in the background, pid {} (-i keeps it on the console)", child.id());
-    ExitCode::SUCCESS
+    for (id, child) in waiting {
+        println!("nodem-client: {}running in the background, pid {} (-i keeps it on the console)", id.map_or(String::new(), |id| format!("{id}: ")), child.id());
+    }
+    if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// Something unique to tell the cloud this instance by (the firmware sends its MAC address).
@@ -282,6 +391,62 @@ fn new_serial() -> String {
     hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
     hasher.write_u32(std::process::id());
     format!("DESKTOP-{:016X}", hasher.finish())
+}
+
+/// A random device id (a version 4 uuid), for an instance that has none.
+fn random_device_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut bytes = [0u8; 16];
+    for half in bytes.chunks_mut(8) {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        hasher.write_u32(std::process::id());
+        half.copy_from_slice(&hasher.finish().to_le_bytes());
+    }
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// Registers the instance of `store` with the cloud, as the name of its directory, with the
+/// registration code of the conf dir's config (or --code); the credentials are kept in it.
+fn register_existing(args: &Args, tls: &Result<std::sync::Arc<rustls::ClientConfig>, String>, store: &mut Store, dir_name: &str) -> Result<(), String> {
+    let pick = |option: &Option<String>, key: &str| option.clone().or_else(|| store.get_str(key).map(str::to_string)).filter(|v| !v.is_empty());
+    let code = pick(&args.code, "reg_code").ok_or("no registration code (reg_code in the conf dir's config, or --code)")?;
+    let host = pick(&args.host, "cloud_host").ok_or("no cloud host (cloud_host in the config, or --host)")?;
+    let tls = tls.as_ref().map_err(|e| e.clone())?;
+    let serial = store.get_str("serial").filter(|s| !s.is_empty()).map_or_else(new_serial, str::to_string);
+    log::info!("instance {dir_name} is not registered yet: registering at {host} as {dir_name:?}");
+    let credentials = cloud::register(&host, tls, &code, &serial, dir_name)?;
+    for (key, value) in [("device_id", &credentials.id), ("device_secret", &credentials.secret), ("device_name", &credentials.name), ("serial", &serial), ("cloud_host", &host)] {
+        store.set_str(key, value).map_err(|e| e.to_string())?;
+    }
+    log::info!("registered as {} ({})", credentials.name, credentials.id);
+    Ok(())
+}
+
+/// An instance without a device secret is registered with the cloud if there is a registration
+/// code. One that stays without a device id gets a random one and the name of its directory, and
+/// the user is warned. An instance without a name gets the directory's too.
+fn prepare_unregistered(args: &Args, tls: &Result<std::sync::Arc<rustls::ClientConfig>, String>, store: &mut Store, dir_name: &str) {
+    if store.get_str("device_secret").is_none_or(str::is_empty) {
+        if let Err(e) = register_existing(args, tls, store, dir_name) {
+            log::warn!("instance {dir_name} is not registered and cannot be: {e}");
+        }
+    }
+    let unnamed = store.get_str("device_name").is_none_or(str::is_empty);
+    if store.get_str("device_id").is_none_or(str::is_empty) {
+        let device_id = random_device_id();
+        log::warn!("instance {dir_name} is not registered yet: using the random device id {device_id} and the name {dir_name:?} (--register registers a new one with the cloud)");
+        let _ = store.set_str("device_id", &device_id);
+        let _ = store.set_str("device_name", dir_name);
+    } else if unnamed {
+        let _ = store.set_str("device_name", dir_name);
+    }
+    if store.get_str("device_secret").is_none_or(str::is_empty) {
+        log::warn!("instance {dir_name} has no device secret: it does not connect to the cloud");
+    }
 }
 
 /// Registers a new instance with the cloud and returns its id: the directory is created, and
@@ -317,15 +482,16 @@ fn register(args: &Args, tls: &std::sync::Arc<rustls::ClientConfig>) -> Result<S
 /// Which instance to run, registering a new one where needed.
 fn choose_instance(args: &Args, tls: &Result<std::sync::Arc<rustls::ClientConfig>, String>) -> Result<String, String> {
     let ids = store::instances(&args.conf);
-    if let Some(id) = &args.id {
-        return if ids.contains(id) { Ok(id.clone()) } else { Err(format!("no instance {id:?} in {} (there are: {})", args.conf.display(), ids.join(", "))) };
+    if let Some(id) = args.ids.first() {
+        // a directory the user made is enough; without credentials it just runs unregistered
+        return if ids.contains(id) || (store::valid_id(id) && args.conf.join(id).is_dir()) { Ok(id.clone()) } else { Err(format!("no instance {id:?} in {} (there are: {})", args.conf.display(), ids.join(", "))) };
     }
     if args.register || ids.is_empty() {
         return register(args, tls.as_ref().map_err(|e| e.clone())?);
     }
     match ids.as_slice() {
         [id] => Ok(id.clone()),
-        _ => Err(format!("{} instances in {}, give one with --id (or --register for a new one):\n  {}", ids.len(), args.conf.display(), ids.join("\n  "))),
+        _ => Err(format!("{} instances in {}, give one as the last argument (or --register for a new one):\n  {}", ids.len(), args.conf.display(), ids.join("\n  "))),
     }
 }
 
@@ -337,6 +503,8 @@ fn run(args: Args) -> Result<(), String> {
     let id = choose_instance(&args, &tls)?;
     let store = Store::open(&args.conf, &id).map_err(|e| format!("{}/{id}: {e}", args.conf.display()))?;
     log::info!("instance {id} in {}", store.dir().display());
+    let mut store = store;
+    prepare_unregistered(&args, &tls, &mut store, &id);
     // while this runs, the instance's directory says so (and is cleaned up on the way out)
     let pidfile = pidfile::PidFile::acquire(store.dir())?;
     // Ctrl+C and termination end the loop below, so that the pid file is removed
@@ -409,6 +577,18 @@ fn run(args: Args) -> Result<(), String> {
     };
 
     display.set_info(device.info(&mut control));
+    #[cfg(feature = "peripherals")]
+    {
+        display.set_peripherals(device.peripherals());
+        display.set_peripherals_place(control.store.get_str(config::PERIPHERALS_POSITION_KEY).and_then(config::parse_place));
+        if args.peripherals {
+            display.open_peripherals();
+        }
+    }
+    #[cfg(not(feature = "peripherals"))]
+    if args.peripherals {
+        log::warn!("--peripherals: this build has no peripherals feature");
+    }
     display.set_menu_driver(args.menu.unwrap_or_else(|| control.menu_config()));
     display.set_background_color(control.background_color());
     display.set_colors(control.colors_config());
@@ -455,6 +635,8 @@ fn run(args: Args) -> Result<(), String> {
             device = Device::boot(&mut control, args.start);
             nodem = control.nodem_config();
             display.set_info(device.info(&mut control));
+            #[cfg(feature = "peripherals")]
+            display.set_peripherals(device.peripherals());
             next_frame = Instant::now();
         }
         if control.take_pkg_ready() {
@@ -487,6 +669,17 @@ fn run(args: Args) -> Result<(), String> {
 
         if !display.poll_events() {
             return Ok(());
+        }
+        #[cfg(feature = "peripherals")]
+        {
+            if control.take_peripherals() {
+                display.open_peripherals();
+            }
+            display.update_peripherals();
+            // the window of the peripherals that was moved keeps its place
+            if let Some(place) = display.take_peripherals_moved() {
+                let _ = control.store.set_str(config::PERIPHERALS_POSITION_KEY, &config::format_place(place));
+            }
         }
         display.set_status(control.status_shown());
         // something picked from the context menu is a command like any other

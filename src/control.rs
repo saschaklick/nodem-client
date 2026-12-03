@@ -36,6 +36,14 @@ pub struct ClientControl {
     pub remote: bool,
     restart: bool,
     quit: bool,
+    /// There is a `peripherals.json`; set by the device when it boots.
+    #[cfg(feature = "peripherals")]
+    pub has_peripherals: bool,
+    #[cfg(feature = "peripherals")]
+    peripherals_requested: bool,
+    /// The simulated peripherals, for what other instances tell them (`^`); set by the device when it boots.
+    #[cfg(feature = "peripherals")]
+    pub peripherals: Option<crate::int_periph::Shared>,
     pkg_ready: bool,
     display_changed: bool,
     loader_mode: ControlMode,
@@ -51,6 +59,12 @@ impl ClientControl {
             remote: false,
             restart: false,
             quit: false,
+            #[cfg(feature = "peripherals")]
+            has_peripherals: false,
+            #[cfg(feature = "peripherals")]
+            peripherals_requested: false,
+            #[cfg(feature = "peripherals")]
+            peripherals: None,
             pkg_ready: false,
             display_changed: false,
             loader_mode: ControlMode::LineMode,
@@ -138,6 +152,12 @@ impl ClientControl {
         std::mem::take(&mut self.quit)
     }
 
+    /// "#peripherals": the window of the simulated peripherals is to be opened.
+    #[cfg(feature = "peripherals")]
+    pub fn take_peripherals(&mut self) -> bool {
+        std::mem::take(&mut self.peripherals_requested)
+    }
+
     /// A package was stored and is to be (re)loaded.
     pub fn take_pkg_ready(&mut self) -> bool {
         std::mem::take(&mut self.pkg_ready)
@@ -154,6 +174,69 @@ impl ClientControl {
 
     fn set_i32(&mut self, key: &str, value: i32) -> Ret {
         if self.store.set_i32(key, value).is_ok() { Ret::Ok } else { Ret::Error }
+    }
+
+    /// "<pin>=<level>" of a `^` command, or "pwm<pin>=<value>,<hz>" with the value from 0 to 2^15.
+    fn set_pin(&mut self, args: &str) -> u8 {
+        /// The codes of the answer: "^0" is ok.
+        const MALFORMED: u8 = 1;
+        #[cfg(feature = "peripherals")]
+        const NOT_AN_INPUT: u8 = 2;
+        #[cfg(feature = "peripherals")]
+        const WRONG_VALUE: u8 = 3;
+        // no peripherals, no input
+        #[cfg(not(feature = "peripherals"))]
+        const NO_INPUT: u8 = 2;
+        #[cfg(feature = "peripherals")]
+        let code = |result: Result<(), crate::int_periph::Refused>| match result {
+            Ok(()) => 0,
+            Err(crate::int_periph::Refused::NotAnInput) => NOT_AN_INPUT,
+            Err(crate::int_periph::Refused::WrongValue) => WRONG_VALUE,
+        };
+        if let Some(args) = args.strip_prefix("pwm") {
+            let parsed = args.split_once('=').and_then(|(pin, value)| {
+                let (duty, hz) = value.split_once(',')?;
+                let value: i64 = duty.trim().parse().ok().filter(|v| (0..=crate::link::PWM_MAX).contains(v))?;
+                hz.trim().parse::<u32>().ok()?;
+                Some((pin.trim().parse::<i32>().ok().filter(|p| *p >= 0)?, value as f64 / crate::link::PWM_MAX as f64))
+            });
+            let Some((_pin, _duty)) = parsed else { return MALFORMED };
+            #[cfg(feature = "peripherals")]
+            return match &self.peripherals {
+                Some(shared) => {
+                    let result = crate::int_periph::lock(shared).set_pwm_input(_pin as _, _duty);
+                    if result.is_ok() {
+                        log::info!("^pwm{_pin}={_duty}");
+                    }
+                    code(result)
+                }
+                None => NOT_AN_INPUT,
+            };
+            #[cfg(not(feature = "peripherals"))]
+            return NO_INPUT;
+        }
+        let parsed = args.split_once('=').and_then(|(pin, level)| {
+            let level = match level.trim() {
+                "1" => true,
+                "0" => false,
+                _ => return None,
+            };
+            Some((pin.trim().parse::<i32>().ok().filter(|p| *p >= 0)?, level))
+        });
+        let Some((_pin, _level)) = parsed else { return MALFORMED };
+        #[cfg(feature = "peripherals")]
+        return match &self.peripherals {
+            Some(shared) => {
+                let result = crate::int_periph::lock(shared).set_level(_pin as _, _level);
+                if result.is_ok() {
+                    log::info!("^{_pin}={}", _level as u8);
+                }
+                code(result)
+            }
+            None => NOT_AN_INPUT,
+        };
+        #[cfg(not(feature = "peripherals"))]
+        NO_INPUT
     }
 
     fn stat(&self, media: &Media, res: &mut dyn Write) {
@@ -197,6 +280,13 @@ fn free_memory() -> u64 {
 
 impl IControl for ClientControl {
     fn process_line(&mut self, line: &str, media: &Media, res: &mut dyn Write) -> (bool, std::fmt::Result) {
+        // "^<pin>=<0|1>" or "^pwm<pin>=<value>,<hz>": another instance tells the level of an input.
+        // "^0" is ok, "^1" is not understood, "^2" the pin is no input here (or there are no
+        // peripherals), "^3" the pin is an input that does not take that kind of value
+        if let Some(line) = line.strip_prefix('^') {
+            let code = self.set_pin(line);
+            return (true, Control::send_result("^", code, res).1);
+        }
         let prefix = "#";
         let Some(line) = line.strip_prefix(prefix) else {
             return (false, Ok(()));
@@ -208,6 +298,11 @@ impl IControl for ClientControl {
 
         match command {
             "reset" => self.restart = true,
+            // opens the window that shows the simulated peripherals (peripherals.json)
+            #[cfg(feature = "peripherals")]
+            "peripherals" if self.has_peripherals => self.peripherals_requested = true,
+            #[cfg(feature = "peripherals")]
+            "peripherals" => ret = Ret::Error,
             // stops the client; not from the cloud: what runs here is not for it to end
             "quit" if self.remote => ret = Ret::Error,
             "quit" => self.quit = true,

@@ -15,6 +15,15 @@ use crate::transport;
 /// The instance directory a target names: an instance of the conf dir, a pid, or the path of a
 /// device config (the file, or the directory holding it).
 fn resolve(conf: &Path, target: &str) -> Result<PathBuf, String> {
+    if store::has_wildcard(target) {
+        // one running instance has to match
+        let up: Vec<String> = store::expand(conf, target)?.into_iter().filter(|id| pidfile::running(&conf.join(id)).is_some()).collect();
+        return match up.as_slice() {
+            [id] => Ok(conf.join(id)),
+            [] => Err(format!("no running instance matches {target:?} in {}", conf.display())),
+            _ => Err(format!("{} running instances match {target:?}, say which one to attach to:\n  {}", up.len(), up.join("\n  "))),
+        };
+    }
     if store::valid_id(target) && conf.join(target).is_dir() {
         return Ok(conf.join(target));
     }
@@ -42,15 +51,25 @@ fn find(conf: &Path, target: Option<&str>) -> Result<(u32, PathBuf), String> {
     let dir = match target {
         Some(target) => resolve(conf, target)?,
         None => {
-            let mut ids = store::instances(conf);
-            match ids.len() {
-                1 => conf.join(ids.remove(0)),
-                0 => return Err(format!("no instance in {}", conf.display())),
-                _ => return Err(format!("{} instances in {}, say which one to attach to:\n  {}", ids.len(), conf.display(), ids.join("\n  "))),
+            // only instances that seem up: a stale pid file (its lock is gone) is no instance
+            let mut up: Vec<(String, u32)> = store::instances(conf).into_iter().filter_map(|id| pidfile::running(&conf.join(&id)).map(|pid| (id, pid))).collect();
+            match up.len() {
+                1 => conf.join(up.remove(0).0),
+                0 => return Err(format!("no running instance in {}", conf.display())),
+                _ => {
+                    let list: Vec<String> = up.iter().map(|(id, pid)| format!("{id} (pid {pid})")).collect();
+                    return Err(format!("{} running instances in {}, say which one to attach to:\n  {}", up.len(), conf.display(), list.join("\n  ")));
+                }
             }
         }
     };
-    let pid = pidfile::running(&dir).ok_or_else(|| format!("no client is running in {}", dir.display()))?;
+    let pid = pidfile::running(&dir).ok_or_else(|| {
+        if dir.join("pid").exists() {
+            format!("no client is running in {} (the pid file is stale, its process is gone)", dir.display())
+        } else {
+            format!("no client is running in {}", dir.display())
+        }
+    })?;
     Ok((pid, dir))
 }
 
@@ -119,6 +138,110 @@ pub fn run(conf: &Path, target: Option<&str>) -> Result<(), String> {
             }
         }
     }
+}
+
+/// `--command`: sends the commands to every instance that is up (or to the targets, if given),
+/// prints what each answers, and does not stay attached. Whether all went well.
+pub fn command(conf: &Path, targets: &[String], commands: &[String]) -> Result<bool, String> {
+    let dirs: Vec<PathBuf> = if targets.is_empty() {
+        let mut up: Vec<PathBuf> = store::instances(conf).into_iter().map(|id| conf.join(id)).filter(|dir| pidfile::running(dir).is_some()).collect();
+        if up.is_empty() {
+            return Err(format!("no running instance in {}", conf.display()));
+        }
+        up.sort();
+        up
+    } else {
+        targets.iter().map(|t| resolve(conf, t)).collect::<Result<_, _>>()?
+    };
+    // the same directory twice (a shell turned `*` into names, `.` among them) is sent to once
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| std::fs::canonicalize(d).ok().is_none_or(|c| if seen.contains(&c) { false } else { seen.push(c); true })).collect();
+    let mut all_ok = true;
+    // one line is enough to say that things that are not instances are not running
+    let mut said_down = false;
+    for dir in &dirs {
+        let name = dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned());
+        match send_commands(dir, commands) {
+            Ok(replies) => {
+                for (command, reply) in commands.iter().zip(&replies) {
+                    all_ok &= reply.ok;
+                    if dirs.len() > 1 || commands.len() > 1 {
+                        println!("[{name}] {command}");
+                    }
+                    if !reply.text.is_empty() {
+                        println!("{}", reply.text);
+                    }
+                    if !reply.ok {
+                        eprintln!("nodem-client: {name}: {command}: failed (code {})", reply.code.map_or("?".into(), |c| c.to_string()));
+                    }
+                }
+            }
+            Err(e) => {
+                all_ok = false;
+                let down = e == NOT_RUNNING;
+                if !down || !std::mem::replace(&mut said_down, true) {
+                    eprintln!("nodem-client: {name}: {e}");
+                }
+            }
+        }
+    }
+    Ok(all_ok)
+}
+
+/// The code of a result line: a prefix of letters, `.`, `_`, `#` or `^` (or none) and one digit.
+fn result_code(line: &str) -> Option<u8> {
+    let (digit, prefix) = line.as_bytes().split_last()?;
+    (digit.is_ascii_digit() && prefix.iter().all(|b| b.is_ascii_alphabetic() || matches!(b, b'.' | b'_' | b'#' | b'^'))).then(|| digit - b'0')
+}
+
+const NOT_RUNNING: &str = "no client is running";
+
+struct Reply {
+    text: String,
+    code: Option<u32>,
+    ok: bool,
+}
+
+/// Sends the commands one by one to the client of `dir`, each answered with a "#<code>" line.
+fn send_commands(dir: &Path, commands: &[String]) -> Result<Vec<Reply>, String> {
+    use interprocess::local_socket::Stream;
+    use interprocess::local_socket::traits::Stream as _;
+    let pid = pidfile::running(dir).ok_or(NOT_RUNNING)?;
+    let name = transport::local_name(dir).map_err(|e| e.to_string())?;
+    let mut stream = Stream::connect(name).map_err(|e| format!("pid {pid}: cannot connect: {e}"))?;
+    stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let mut pending = String::new();
+    let mut buf = [0u8; 4096];
+    let mut replies = Vec::new();
+    for command in commands {
+        write_all(&mut stream, format!("{command}\n").as_bytes()).map_err(|e| format!("connection lost: {e}"))?;
+        let until = Instant::now() + Duration::from_secs(10);
+        let reply = loop {
+            // the reply ends with the first line that is a result: a prefix ("#", "vm.", "dom.",
+            // "pkg", or none) and the code as a digit
+            let end = pending.split_inclusive('\n').scan(0usize, |at, line| {
+                *at += line.len();
+                Some((*at, line))
+            }).find(|(_, line)| result_code(line.trim_end()).is_some());
+            if let Some((at, line)) = end {
+                let code = result_code(line.trim_end()).map(u32::from);
+                let text = pending[..at - line.len()].trim_end().replace("\r\n", "\n");
+                pending.drain(..at);
+                break Reply { text, code, ok: code == Some(0) };
+            }
+            if Instant::now() >= until {
+                return Err(format!("{command}: no answer"));
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => return Err("the client closed the connection".into()),
+                Ok(n) => pending.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(format!("connection lost: {e}")),
+            }
+        };
+        replies.push(reply);
+    }
+    Ok(replies)
 }
 
 /// Writes it all to a stream that does not block.
@@ -238,7 +361,7 @@ fn terminal(mut stream: interprocess::local_socket::Stream, pid: u32, dir: &Path
                 _ => {}
             }
             for line in send {
-                write_all(&mut stream, format!("{line}\r\n").as_bytes()).map_err(|e| format!("connection lost: {e}"))?;
+                write_all(&mut stream, format!("{line}\n").as_bytes()).map_err(|e| format!("connection lost: {e}"))?;
             }
             draw(&ed).map_err(io_err)?;
         }
@@ -251,5 +374,16 @@ fn terminal(mut stream: interprocess::local_socket::Stream, pid: u32, dir: &Path
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::result_code;
+
+    #[test]
+    fn result_lines() {
+        assert_eq!((result_code("0"), result_code("#0"), result_code("vm.2"), result_code("pkg0")), (Some(0), Some(0), Some(2), Some(0)));
+        assert_eq!((result_code(""), result_code("rgb332,std,control"), result_code("page 1"), result_code("12")), (None, None, None, None));
     }
 }

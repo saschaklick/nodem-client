@@ -44,7 +44,8 @@ pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The ids of the instances in `conf`: sub-directories whose config holds a device id and secret.
+/// The ids of the instances in `conf`: sub-directories with a config file (one that is not
+/// registered yet gets its device id when it is run).
 pub fn instances(conf: &Path) -> Vec<String> {
     let mut ids: Vec<String> = fs::read_dir(conf)
         .into_iter()
@@ -53,12 +54,51 @@ pub fn instances(conf: &Path) -> Vec<String> {
         .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|id| valid_id(id))
-        .filter(|id| {
-            read_map(&conf.join(id).join("config")).is_ok_and(|m| m.get("device_id").is_some_and(|v| !v.is_empty()) && m.get("device_secret").is_some_and(|v| !v.is_empty()))
-        })
+        .filter(|id| conf.join(id).join("config").is_file())
         .collect();
     ids.sort();
     ids
+}
+
+/// Whether `name` matches `pattern`: `*` is any characters or none, `?` exactly one.
+pub fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (mut pi, mut ni) = (0, 0);
+    // where the last `*` was, and how much of the name it has taken so far
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+pub fn has_wildcard(text: &str) -> bool {
+    text.contains(['*', '?'])
+}
+
+/// The instances of `conf` a name stands for: the name itself, or for one with wildcards all the
+/// instances that match it (an error for none).
+pub fn expand(conf: &Path, name: &str) -> Result<Vec<String>, String> {
+    if !has_wildcard(name) {
+        return Ok(vec![name.to_string()]);
+    }
+    let found: Vec<String> = instances(conf).into_iter().filter(|id| wildcard_match(name, id)).collect();
+    if found.is_empty() {
+        return Err(format!("no instance matches {name:?} in {}", conf.display()));
+    }
+    Ok(found)
 }
 
 impl Store {
@@ -75,6 +115,18 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The conf dir the instance is in.
+    #[cfg(feature = "peripherals")]
+    pub fn conf_dir(&self) -> &Path {
+        &self.conf
+    }
+
+    #[cfg(feature = "peripherals")]
+    /// A file of the instance (`peripherals.json`, ...), else the one of the same name in the conf dir.
+    pub fn find_file(&self, name: &str) -> Option<PathBuf> {
+        [self.dir.join(name), self.conf.join(name)].into_iter().find(|p| p.is_file())
     }
 
     pub fn get_str(&self, key: &str) -> Option<&str> {
@@ -156,4 +208,15 @@ pub fn default_conf_dir() -> PathBuf {
 /// The defaults of the conf dir (its `config` file).
 pub fn read_defaults(conf: &Path) -> io::Result<BTreeMap<String, String>> {
     read_map(&conf.join("config"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wildcard_match as m;
+
+    #[test]
+    fn wildcards() {
+        assert!(m("512-*", "512-1") && m("*", "") && m("5?2-?", "512-1") && m("*-1", "512-1") && m("a*b*c", "aXXbYYc") && m("**", "x"));
+        assert!(!m("512-?", "512-10") && !m("512-?", "512-") && !m("a*b", "abc") && !m("x", "") && !m("?", ""));
+    }
 }

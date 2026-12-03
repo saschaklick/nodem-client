@@ -33,7 +33,13 @@ impl TextOverlay {
     }
 
     /// `text` as RGB24 on a dark background, with its width and height in pixels.
+    #[allow(dead_code)] // the tests use it
     pub fn render(&mut self, text: &str) -> (Vec<u8>, u16, u16) {
+        self.render_with(text, BACKGROUND, TEXT)
+    }
+
+    /// `text` as RGB24 in the given colors.
+    pub fn render_with(&mut self, text: &str, background: [u8; 3], foreground: [u8; 3]) -> (Vec<u8>, u16, u16) {
         let size = self.surface.get_text_size(FONT, text);
         let (w, h) = (size.width as i32 + 2 * PAD, size.height as i32 + 2 * PAD);
         self.fb.clear();
@@ -41,21 +47,27 @@ impl TextOverlay {
         self.surface.resize(std::ptr::slice_from_raw_parts_mut(self.fb.as_mut_ptr(), self.fb.len()), w as u16, h as u16);
 
         let color = |rgb: [u8; 3]| Color::from_rgb(rgb[0], rgb[1], rgb[2]);
-        self.surface.fill_rect(Area { point: Point { x: 0, y: 0 }, size: Size { width: w as _, height: h as _ } }, color(BACKGROUND));
-        self.surface.palette = [color(BACKGROUND), color(TEXT)];
+        self.surface.fill_rect(Area { point: Point { x: 0, y: 0 }, size: Size { width: w as _, height: h as _ } }, color(background));
+        self.surface.palette = [color(background), color(foreground)];
         self.surface.draw_text(FONT, text, Point { x: PAD as _, y: PAD as _ });
 
         let stencil = Surface::pixel_buffer_size(w as u16, h as u16);
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
         for i in 0..(w * h) as usize {
-            rgb.extend_from_slice(&crate::display::pixel_rgb(&self.fb, stencil, i).unwrap_or(BACKGROUND));
+            rgb.extend_from_slice(&crate::display::pixel_rgb(&self.fb, stencil, i).unwrap_or(background));
         }
         (rgb, w as u16, h as u16)
     }
 
     /// `text` as an SDL image.
+    #[allow(dead_code)]
     pub fn image(&mut self, text: &str) -> Option<sdl2::surface::Surface<'static>> {
-        let (mut rgb, w, h) = self.render(text);
+        self.image_with(text, BACKGROUND, TEXT)
+    }
+
+    /// `text` as an SDL image in the given colors.
+    pub fn image_with(&mut self, text: &str, background: [u8; 3], foreground: [u8; 3]) -> Option<sdl2::surface::Surface<'static>> {
+        let (mut rgb, w, h) = self.render_with(text, background, foreground);
         let image = sdl2::surface::Surface::from_data(&mut rgb, w as u32, h as u32, w as u32 * 3, PixelFormatEnum::RGB24).ok()?;
         // a copy that owns its pixels
         image.convert_format(PixelFormatEnum::RGB24).ok()

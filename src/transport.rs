@@ -142,13 +142,17 @@ impl<T: Read + Write> Duplex for T {}
 /// Accepts a connection, without waiting: the stream (not blocking) and who it is.
 type Accept = Box<dyn FnMut() -> Option<(Box<dyn Duplex>, String)>>;
 
-/// A control interface that clients connect to: one client at a time (a new connection
-/// replaces the old one). Over TCP, or over the local socket of the instance.
+/// A control interface that clients connect to, up to `MAX_CLIENTS` at a time (past that the
+/// oldest is dropped): someone attached, and the peripherals of other instances that are linked
+/// to this one. Over TCP, or over the local socket of the instance.
 pub struct Server {
     accept: Accept,
     addr: Option<std::net::SocketAddr>,
-    client: Option<(Box<dyn Duplex>, Input, Vec<u8>)>,
+    clients: Vec<(Box<dyn Duplex>, Input, Vec<u8>)>,
 }
+
+/// How many clients a control interface serves at once.
+const MAX_CLIENTS: usize = 16;
 
 /// Where the local control socket of the instance in `dir` is. On Unix a file in it (so the
 /// permissions of the directory and the file say who may connect); on Windows a named pipe,
@@ -176,7 +180,7 @@ impl Server {
             let _ = stream.set_nodelay(true);
             Some((Box::new(stream) as Box<dyn Duplex>, peer.to_string()))
         };
-        Ok(Self { accept: Box::new(accept), addr, client: None })
+        Ok(Self { accept: Box::new(accept), addr, clients: Vec::new() })
     }
 
     /// The local socket of the instance in `dir`. The pid file is held by now, so a socket file
@@ -198,7 +202,7 @@ impl Server {
             stream.set_nonblocking(true).ok()?;
             Some((Box::new(stream) as Box<dyn Duplex>, "local".to_string()))
         };
-        Ok(Self { accept: Box::new(accept), addr: None, client: None })
+        Ok(Self { accept: Box::new(accept), addr: None, clients: Vec::new() })
     }
 
     pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
@@ -208,52 +212,58 @@ impl Server {
     pub fn poll(&mut self, device: &mut Device, control: &mut ClientControl) {
         if let Some((stream, who)) = (self.accept)() {
             log::info!("control client connected: {who}");
-            self.client = Some((stream, Input::default(), Vec::new()));
+            // the oldest goes when there are too many
+            if self.clients.len() >= MAX_CLIENTS {
+                self.clients.remove(0);
+            }
+            self.clients.push((stream, Input::default(), Vec::new()));
         }
 
-        let Some((stream, input, out)) = &mut self.client else { return };
-        let mut buf = [0u8; 4096];
-        let mut closed = false;
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => {
-                    closed = true;
-                    break;
-                }
-                Ok(n) => out.extend_from_slice(input.feed(&buf[..n], device, control).as_bytes()),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => {
-                    closed = true;
-                    break;
+        self.clients.retain_mut(|(stream, input, out)| {
+            let mut buf = [0u8; 4096];
+            let mut closed = false;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => {
+                        closed = true;
+                        break;
+                    }
+                    Ok(n) => out.extend_from_slice(input.feed(&buf[..n], device, control).as_bytes()),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        closed = true;
+                        break;
+                    }
                 }
             }
-        }
 
-        while !out.is_empty() {
-            match stream.write(out) {
-                Ok(0) => break,
-                Ok(n) => {
-                    out.drain(..n);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => {
-                    closed = true;
-                    break;
+            while !out.is_empty() {
+                match stream.write(out) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        out.drain(..n);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        closed = true;
+                        break;
+                    }
                 }
             }
-        }
 
-        if closed && out.is_empty() {
-            log::info!("control client disconnected");
-            self.client = None;
-        }
+            let gone = closed && out.is_empty();
+            if gone {
+                log::info!("control client disconnected");
+            }
+            !gone
+        });
     }
 
     /// Whether replies are still waiting for a slow client.
     pub fn pending(&self) -> bool {
-        self.client.as_ref().is_some_and(|(_, _, out)| !out.is_empty())
+        self.clients.iter().any(|(_, _, out)| !out.is_empty())
     }
 }
 

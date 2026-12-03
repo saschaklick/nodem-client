@@ -5,6 +5,25 @@ use nodem_rs::{Color, SCREEN_SIZE};
 
 pub const NODEM_KEY: &str = "nodem";
 pub const OUTPUT_KEY: &str = "output";
+/// Where the window of the peripherals is, `<screen>:<x>:<y>` (x and y from the corner of the screen).
+#[cfg(feature = "peripherals")]
+pub const PERIPHERALS_POSITION_KEY: &str = "peripherals_position";
+
+/// A place of a window: the screen (its number) and the position on it.
+#[cfg(feature = "peripherals")]
+pub type Place = (u32, i32, i32);
+
+#[cfg(feature = "peripherals")]
+pub fn parse_place(s: &str) -> Option<Place> {
+    let mut parts = s.trim().split(':');
+    let place = (parts.next()?.trim().parse().ok()?, parts.next()?.trim().parse().ok()?, parts.next()?.trim().parse().ok()?);
+    parts.next().is_none().then_some(place)
+}
+
+#[cfg(feature = "peripherals")]
+pub fn format_place((screen, x, y): Place) -> String {
+    format!("{screen}:{x}:{y}")
+}
 pub const HUB75_KEY: &str = "hub75";
 
 pub const OUTPUT_DEFAULT: &str = "window:0";
@@ -447,6 +466,16 @@ impl Colors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "peripherals")]
+    #[test]
+    fn places() {
+        assert_eq!(parse_place("1:-10:20"), Some((1, -10, 20)));
+        assert_eq!(format_place((0, 5, 6)), "0:5:6");
+        for bad in ["", "1", "1:2", "1:2:3:4", "a:2:3", "1:x:3"] {
+            assert_eq!(parse_place(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn output_values() {

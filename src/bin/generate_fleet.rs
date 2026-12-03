@@ -3,7 +3,8 @@
 //! Each gets a directory `<conf>/<name>-<index>` with a config of its own: its name, a random
 //! serial (it registers itself with the cloud when it is first run), the nodem size, and an
 //! `output` that is a frame on the screen, placed so that the instances lie next to each other
-//! in rows of `--columns`, left to right and top to bottom.
+//! in rows of `--columns`, left to right and top to bottom. With `--peripherals` each also gets a
+//! copy of that `peripherals.json`.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -23,6 +24,8 @@ USAGE: generate_fleet -w <WIDTH> -h <HEIGHT> -n <NAME> -c <COUNT> [OPTIONS]
       --scale <N>       window pixels per nodem pixel [default: 2]
       --columns <N>     frames next to each other before a new row starts [default: as many as
                         fit the width of the screen]
+  -p, --peripherals <FILE>
+                        a peripherals.json that is copied into every instance
       --conf <DIR>      conf dir [default: $NODEM_CLIENT_CONF, else conf/ of the source tree]
       --help            this text
 
@@ -37,12 +40,13 @@ struct Args {
     screen: u32,
     scale: u32,
     columns: Option<u32>,
+    peripherals: Option<PathBuf>,
     conf: PathBuf,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
     let (mut width, mut height, mut name, mut count) = (None, None, None, None);
-    let (mut screen, mut scale, mut columns) = (0, 2, None);
+    let (mut screen, mut scale, mut columns, mut peripherals) = (0, 2, None, None);
     let mut conf = match std::env::var_os("NODEM_CLIENT_CONF") {
         Some(dir) => PathBuf::from(dir),
         None => Path::new(env!("CARGO_MANIFEST_DIR")).join("conf"),
@@ -62,6 +66,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "-s" | "--screen" => screen = number("--screen", value("--screen")?, 0, 255)?,
             "--scale" => scale = number("--scale", value("--scale")?, 1, 16)?,
             "--columns" => columns = Some(number("--columns", value("--columns")?, 1, 10_000)?),
+            "-p" | "--peripherals" => peripherals = Some(PathBuf::from(value("--peripherals")?)),
             "--conf" => conf = value("--conf")?.into(),
             _ => return Err(format!("unknown argument {arg}")),
         }
@@ -79,6 +84,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         screen,
         scale,
         columns,
+        peripherals,
         conf,
     }))
 }
@@ -113,6 +119,8 @@ fn run(args: Args) -> Result<(), String> {
     if !args.conf.is_dir() {
         return Err(format!("{}: conf dir does not exist", args.conf.display()));
     }
+    // read once, before anything is made: a bad file leaves nothing behind
+    let peripherals = args.peripherals.as_ref().map(|path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))).transpose()?;
     let (frame_w, frame_h) = (args.width * args.scale, args.height * args.scale);
     let screen = screen_size(args.screen);
     let columns = match (args.columns, &screen) {
@@ -142,9 +150,12 @@ fn run(args: Args) -> Result<(), String> {
             screen = args.screen,
             serial = new_serial(*index),
         );
-        std::fs::create_dir(dir).and_then(|_| std::fs::write(dir.join("config"), config)).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::create_dir(dir)
+            .and_then(|_| std::fs::write(dir.join("config"), config))
+            .and_then(|_| peripherals.as_ref().map_or(Ok(()), |text| std::fs::write(dir.join("peripherals.json"), text)))
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    println!("generate_fleet: {} instances {}-0 .. {}-{} in {} ({columns} per row, {frame_w}x{frame_h} each)", args.count, args.name, args.name, args.count - 1, args.conf.display());
+    println!("generate_fleet: {} instances {}-0 .. {}-{} in {} ({columns} per row, {frame_w}x{frame_h} each{})", args.count, args.name, args.name, args.count - 1, args.conf.display(), if peripherals.is_some() { ", with peripherals.json" } else { "" });
     Ok(())
 }
 

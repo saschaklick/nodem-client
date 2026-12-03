@@ -16,6 +16,13 @@ use crate::store::{PKG_CAPACITY, Store};
 const REG_CODE_LEN: usize = 6;
 const DEVICE_NAME_LEN: std::ops::RangeInclusive<usize> = 3..=64;
 const PING_DEFAULT_SECS: i32 = 60;
+/// What "#stat" says of the wifi: a simulated network that is always there.
+const WIFI_STATUS: &str = "connected";
+const WIFI_SSID: &str = "Direct";
+const WIFI_IP: &str = "192.168.0.2";
+const WIFI_MASK: &str = "255.255.255.0";
+const WIFI_GATEWAY: &str = "192.168.0.1";
+const WIFI_RSSI: i32 = -50;
 const PING_INTERVAL_RANGE: std::ops::RangeInclusive<i32> = 1..=3600;
 
 #[repr(u8)]
@@ -257,19 +264,16 @@ impl ClientControl {
         NO_INPUT
     }
 
-    fn stat(&self, media: &Media, res: &mut dyn Write) {
+    /// "#stat": the ping interval, the wifi, the cloud and the output, one line each.
+    fn stat(&self, res: &mut dyn Write) {
         let ping = self.store.get_i32("ping").unwrap_or(PING_DEFAULT_SECS);
-        let _ = write!(res, "dev,{ping},{},\r\n", free_memory());
+        let _ = write!(res, "dev,{ping},\r\n");
 
-        let _ = write!(res, "pkg,{},{},", self.pkg_size, PKG_CAPACITY);
-        if self.pkg_size > 0 {
-            for c in media.get_meta().chars() {
-                let _ = res.write_char(if c == '\r' || c == '\n' { ' ' } else { c });
-            }
-        }
-        let _ = res.write_str("\r\n");
+        // "wifi,<status>,<ssid>,<ip>,<mask>,<gateway>,<rssi>,": there is no wifi here, the machine's network is
+        // shown as one that is always connected
+        let _ = write!(res, "wifi,{WIFI_STATUS},{WIFI_SSID},{WIFI_IP},{WIFI_MASK},{WIFI_GATEWAY},{WIFI_RSSI},\r\n");
 
-        // "cloud,<registration>,<connection>,<host>,<name>,<error>"
+        // "cloud,<registration>,<connection>,<server address>,<name>,"
         let registered = self.store.get_str("device_id").is_some_and(|id| !id.is_empty());
         let connection = self.cloud.as_ref().and_then(|c| c.lock().ok().map(|c| c.connection)).unwrap_or("disconnected");
         let _ = write!(
@@ -279,25 +283,15 @@ impl ClientControl {
             self.store.get_str("cloud_host").unwrap_or(""),
             self.store.get_str("device_name").unwrap_or(""),
         );
-        let _ = write!(res, "output,{}\r\n", self.output_config().format());
-        // no LED matrix either, see config::hub75_valid
-        let _ = write!(res, "hub75,0,,\r\n");
+
+        // "output:<on>,<width>x<height>": whether the framebuffer is mapped to an output, and its size
+        let nodem = self.nodem_config();
+        let _ = write!(res, "output:{},{}x{}\r\n", nodem.output.is_some() as u8, nodem.width, nodem.height);
     }
 }
 
-/// Available memory of the machine in bytes, 0 if unknown.
-fn free_memory() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|text| {
-            let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
-            line.split_whitespace().nth(1)?.parse::<u64>().ok()
-        })
-        .map_or(0, |kib| kib * 1024)
-}
-
 impl IControl for ClientControl {
-    fn process_line(&mut self, line: &str, media: &Media, res: &mut dyn Write) -> (bool, std::fmt::Result) {
+    fn process_line(&mut self, line: &str, _media: &Media, res: &mut dyn Write) -> (bool, std::fmt::Result) {
         // "^<pin>=<0|1>" or "^pwm<pin>=<value>,<hz>": another instance tells the level of an input.
         // "^0" is ok, "^1" is not understood, "^2" the pin is no input here (or there are no
         // peripherals), "^3" the pin is an input that does not take that kind of value
@@ -364,7 +358,7 @@ impl IControl for ClientControl {
             "nvs" => {
                 let _ = res.write_str(&self.store.list());
             }
-            "stat" => self.stat(media, res),
+            "stat" => self.stat(res),
             // "#output,window:<screen>[:<width>:<height>[:<x>:<y>]]" or "#output,screen:<screen>":
             // where the framebuffer is shown, a bare "#output" is the default.
             "output" => {

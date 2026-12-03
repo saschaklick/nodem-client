@@ -52,7 +52,7 @@ each answered with `#<code>` (0 ok, 1 error, 2 malformed value):
 | `#quit` | stop the client (the reply is sent first). Only from the local interfaces (socket, TCP, stdin); the cloud gets `#1` |
 | `#reg,<code>,<name>` / `#host[,<host>]` / `#ping[,<s>]` / `#status[,0\|1]` | stored as on the device; there is no cloud connection |
 | `#nvs` | list the stored `key=value` pairs |
-| `#stat` | `dev`, `pkg`, `modem`, `cloud`, `output`, `hub75` lines |
+| `#stat` | four lines: `dev,<ping_interval_s>,`, `wifi,<status>,<ssid>,<dev_ip>,<mask>,<gateway>,<rssi>,` (simulated: always `connected` to `Direct`, 192.168.0.2 / 255.255.255.0 via 192.168.0.1, -50 dBm), `cloud,<registration>,<connection>,<server_address>,<name>,` and `output:<on>,<w>x<h>` (`<on>` is 1 if the framebuffer is mapped to an output, `<w>x<h>` its size) |
 | `#output,window:<screen>[:<w>:<h>[:<x>:<y>]]` | show the framebuffer in a window on a screen (`<screen>`: its number or id, see `--list-screens`); `<w>:<h>` is the window's size in pixels (0 or none: the mapped framebuffer's size times `--scale`), `<x>:<y>` its place on the screen (none: centered). Applied live; bare `#output` is `window:0` |
 | `#menu,<driver>` | where the right-click context menu is drawn: `sdl2popup[:<scale>]` (default; a borderless window per menu and submenu, `<scale>` window pixels per menu pixel, 2 without), `sdl2:<scale>` (an overlay on the output window, `<scale>` window pixels per menu pixel, 1-16; plain `sdl2` is scale 1) or `surface` (into the nodem surface, shown the way the `output` entry of `#nodem` maps it); bare `#menu` is the default. `--menu <driver>` overrides it for a run |
 | `#overlay,<corner>` | shows the frame rate the surface is rendered at in a corner of the window, drawn with nodem's system font: `top-left`, `top-right`, `bottom-left`, `bottom-right`, or `off` (default, also a bare `#overlay`) |
@@ -91,6 +91,67 @@ It then connects to `wss://<cloud_host>/ws/device`, where the cloud sends comman
 `#reg` and `#host` only store the code/name and host that the next `--register` uses.
 
 After the intro animation the client shows page 0, or runs program 0 if the packages have no page 0. `--page <N>` or `--program <N>` start that page/program instead. It is shown again after `#reset` and when a new package arrives.
+
+## Running a fleet
+
+A fleet is many instances of one pattern, each with its own directory in the conf dir, shown as frames
+next to each other on a screen. Making them, registering them with the cloud and starting them takes
+three steps.
+
+**1. Set the registration defaults** in `conf/config` (or the conf dir of `--conf`): the host of the
+cloud and the registration code it gave you, which every instance of the fleet registers with.
+
+```
+cloud_host=cloud.example.com
+reg_code=ABC123
+```
+
+**2. Make the instances** with `generate_fleet`. This only writes directories (nothing is registered or
+started yet), and nothing that exists is changed: if one directory of the fleet is there already, none is made.
+
+```
+cargo run --release --bin generate_fleet -- -w 128 -h 64 -n panel -c 12 --columns 4 -p fleet-peripherals.json
+```
+
+That makes `conf/panel-0` .. `conf/panel-11`, each with a `config` (its name, a random `serial`, the size
+of the nodem surface and an `output` that is a frame, placed so that the frames lie next to each other in
+rows of 4) and a copy of `fleet-peripherals.json` as its `peripherals.json`. `-w`, `-h`, `-n` and `-c`
+are required; the options are `-s <screen>` (see `nodem-client --list-screens`), `--scale <N>` (window
+pixels per nodem pixel, 2), `--columns <N>` (without it as many as fit the width of the screen),
+`-p <FILE>` and `--conf <DIR>`. It warns if the frames do not fit the screen.
+
+**3. Start them.** An instance that is not registered yet registers itself when it starts: with the
+`reg_code` and `cloud_host` of the defaults, under its `serial`, and as the name of its directory (`panel-3`).
+The credentials the cloud issues (`device_id`, `device_secret`) are kept in the `config` of the instance, so
+this happens once. Give all the IDs, or a pattern (`*` is any characters, `?` exactly one; quote it so that
+the shell leaves it alone), and each is started in the background:
+
+```
+cargo run --release -- panel-0 panel-1 panel-2
+cargo run --release -- 'panel-*'
+```
+
+Each instance is its own process with its own window. Every one that is still running after 1.5 seconds is
+reported with its pid, one that ends at once (already running, no such instance, ...) is reported as such. Their
+messages (registration problems too) are gone with the console: run one instance with `-i` to see them. `-i`
+cannot be used with more than one ID.
+
+**Checking.** `-c` sends a command to every instance that is running (or to the IDs and patterns given)
+without attaching, and prints the answers:
+
+```
+nodem-client -c '#stat' 'panel-*'      # cloud,registered,connected,<host>,<name>, for each
+nodem-client -c '#quit' 'panel-*'      # stops them
+```
+
+`-c` can be given several times; the commands are sent in order. `-a <ID>` attaches to one instance to type
+commands.
+
+If registering does not work (no `reg_code`, the cloud cannot be reached, the code is refused), the instance
+warns (visible with `-i`), runs unregistered under a random device id and the name of its directory, and tries
+again at its next start; `--code` and `--host` override the defaults for one start. Instances that were registered stay registered:
+running `generate_fleet` again needs another `-n` (or the old directories removed), and removing a directory
+does not unregister it from the cloud.
 
 ## Icon
 

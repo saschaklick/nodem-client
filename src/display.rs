@@ -354,6 +354,8 @@ mod window {
         fps_frames: u32,
         fps_since: Instant,
         fps: Option<f32>,
+        /// "onln", "offl" or "reg", shown next to the frame rate.
+        online: &'static str,
         text: Option<crate::overlay::TextOverlay>,
         /// What the window shows now, so that a frame that is no different is not drawn again.
         shown: Shown,
@@ -395,7 +397,7 @@ mod window {
             let pump = sdl.event_pump()?;
             let move_cursor = Cursor::from_system(SystemCursor::SizeAll).ok();
             let arrow_cursor = Cursor::from_system(SystemCursor::Arrow).ok();
-            Ok(Self { window, title: title.to_string(), colors: Colors::default(), #[cfg(feature = "peripherals")] peripherals_view: None, #[cfg(feature = "peripherals")] peripherals: None, #[cfg(feature = "peripherals")] peripherals_place: None, outside: [16, 16, 16], drag: None, menu: None, menu_driver: MenuDriver::default(), overlay: None, fps_frames: 0, fps_since: Instant::now(), fps: None, text: None, shown: Shown { stale: true, ..Shown::default() }, scratch: Scratch::default(), info: Info::default(), status: true, view: None, picked: None, focus_lost: None, cursor_hide_at: None, moved: None, quiet_until: Instant::now() + SETTLE, move_cursor, arrow_cursor, pump, video, scale, output: output.clone(), size, image: Vec::new(), sdl })
+            Ok(Self { window, title: title.to_string(), colors: Colors::default(), #[cfg(feature = "peripherals")] peripherals_view: None, #[cfg(feature = "peripherals")] peripherals: None, #[cfg(feature = "peripherals")] peripherals_place: None, outside: [16, 16, 16], drag: None, menu: None, menu_driver: MenuDriver::default(), overlay: None, fps_frames: 0, fps_since: Instant::now(), fps: None, online: "offl", text: None, shown: Shown { stale: true, ..Shown::default() }, scratch: Scratch::default(), info: Info::default(), status: true, view: None, picked: None, focus_lost: None, cursor_hide_at: None, moved: None, quiet_until: Instant::now() + SETTLE, move_cursor, arrow_cursor, pump, video, scale, output: output.clone(), size, image: Vec::new(), sdl })
         }
 
         fn build(sdl: &sdl2::Sdl, video: &VideoSubsystem, title: &str, output: &OutputConfig, scale: u32, size: (u16, u16)) -> Result<Window, String> {
@@ -515,6 +517,13 @@ mod window {
         /// open (or has just closed) and follows the mouse.
         pub fn wants_present(&self) -> bool {
             self.shown.stale || self.menu.is_some() || self.shown.menu
+        }
+
+        /// How the client is connected to the cloud, shown next to the frame rate.
+        pub fn set_online(&mut self, online: &'static str) {
+            if self.online != online {
+                self.online = online;
+            }
         }
 
         /// The corner the frame rate is shown in; none: not shown.
@@ -837,10 +846,12 @@ mod window {
         /// `mapping`: the "output" entry of "#nodem"; `phase` animates the border.
         pub fn present(&mut self, fb: &[u8], fb_w: u16, fb_h: u16, mapping: Option<Mapping>, phase: u32) {
             let panel = panel_size(&self.output, mapping, fb_w, fb_h);
-            let overlay_text = self.overlay.map(|_| match self.fps {
+            let fps_text = self.overlay.map(|_| match self.fps {
                 Some(fps) => format!("{:.0}", fps),
                 None => "...".to_string(),
             });
+            // what the overlay shows, to see if it changed
+            let overlay_text = fps_text.as_ref().map(|fps| format!("{fps} {}", self.online));
 
             // a frame that looks like the one shown is not drawn again (a window costs more than
             // the nodem frame does): unless something moves, or is on top of it
@@ -899,20 +910,27 @@ mod window {
             // blitting converts to the format of the window
             let _ = image.blit_scaled(Rect::new(0, 0, fb_w as u32, fb_h as u32), &mut window_surface, target);
             self.view = Some(View { target: (target.x(), target.y(), target.width() as i32, target.height() as i32), panel, fb: fb_size, mapping });
-            if let (Some(corner), Some(text)) = (self.overlay, overlay_text) {
-                if let Some(image) = self.text.get_or_insert_with(crate::overlay::TextOverlay::new).image(&text) {
-                    if let Ok(image) = image.convert_format(window_surface.pixel_format_enum()) {
-                        let (w, h) = (image.width() as i32 * crate::overlay::SCALE, image.height() as i32 * crate::overlay::SCALE);
-                        let (m, ww, wh) = (crate::overlay::MARGIN, ww as i32, wh as i32);
-                        let x = match corner {
-                            Corner::TopLeft | Corner::BottomLeft => m,
-                            Corner::TopRight | Corner::BottomRight => ww - w - m,
-                        };
-                        let y = match corner {
-                            Corner::TopLeft | Corner::TopRight => m,
-                            Corner::BottomLeft | Corner::BottomRight => wh - h - m,
-                        };
-                        let _ = image.blit_scaled(Rect::new(0, 0, image.width(), image.height()), &mut window_surface, Rect::new(x, y, w as u32, h as u32));
+            // the frame rate sits in the corner, the status next to it on the side of the window's middle
+            if let (Some(corner), Some(fps)) = (self.overlay, fps_text) {
+                let online = self.online;
+                let text = self.text.get_or_insert_with(crate::overlay::TextOverlay::new);
+                let images: Vec<_> = [fps.as_str(), online].into_iter().filter_map(|t| text.image(t)).filter_map(|i| i.convert_format(window_surface.pixel_format_enum()).ok()).collect();
+                if let [fps, rest @ ..] = images.as_slice() {
+                    let (m, ww, wh) = (crate::overlay::MARGIN, ww as i32, wh as i32);
+                    let size = |i: &sdl2::surface::Surface| (i.width() as i32 * crate::overlay::SCALE, i.height() as i32 * crate::overlay::SCALE);
+                    let right = matches!(corner, Corner::TopRight | Corner::BottomRight);
+                    let (w, h) = size(fps);
+                    let y = match corner {
+                        Corner::TopLeft | Corner::TopRight => m,
+                        Corner::BottomLeft | Corner::BottomRight => wh - h - m,
+                    };
+                    let x = if right { ww - w - m } else { m };
+                    let _ = fps.blit_scaled(Rect::new(0, 0, fps.width(), fps.height()), &mut window_surface, Rect::new(x, y, w as u32, h as u32));
+                    if let Some(status) = rest.first() {
+                        let (sw, sh) = size(status);
+                        let gap = 2 * crate::overlay::SCALE;
+                        let sx = if right { x - gap - sw } else { x + w + gap };
+                        let _ = status.blit_scaled(Rect::new(0, 0, status.width(), status.height()), &mut window_surface, Rect::new(sx, y + (h - sh) / 2, sw as u32, sh as u32));
                     }
                 }
             }
@@ -953,6 +971,8 @@ mod window {
         pub fn set_info(&mut self, _info: Info) {}
 
         pub fn set_status(&mut self, _on: bool) {}
+
+        pub fn set_online(&mut self, _online: &'static str) {}
 
         pub fn take_picked(&mut self) -> Option<Action> {
             None

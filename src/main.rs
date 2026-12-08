@@ -686,6 +686,7 @@ fn run(args: Args) -> Result<(), String> {
             }
         }
         display.set_status(control.status_shown());
+        display.set_online(control.online_status());
         // something picked from the context menu is a command like any other
         match display.take_picked() {
             Some(menu::Action::Quit) => return Ok(()),

@@ -135,6 +135,17 @@ impl ClientControl {
         self.store.get_str(config::OVERLAY_KEY).and_then(Corner::parse_setting).flatten()
     }
 
+    /// How the client is online, in four letters for the overlay: "onln" while it is connected
+    /// to the cloud, "offl" while it is registered but not, "reg" when it is not registered
+    /// (there is no cloud connection to make).
+    pub fn online_status(&self) -> &'static str {
+        match &self.cloud {
+            None => "reg",
+            Some(cloud) if cloud.lock().is_ok_and(|c| c.connection == "connected") => "onln",
+            Some(_) => "offl",
+        }
+    }
+
     /// Whether the connection status overlay is on ("#status"); it is unless it was turned off.
     pub fn status_shown(&self) -> bool {
         self.store.get_i32("status") != Some(0)

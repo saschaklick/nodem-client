@@ -62,7 +62,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nodem_rs::virtmach::{RuntimeError, VMAtom, VirtMach, interrupts::{SoftInterrupt, periph}};
+use nodem_rs::virtmach::{msg, RuntimeError, VMAtom, VirtMach, interrupts::{SoftInterrupt, periph}};
 use serde::Deserialize;
 
 pub const INDEX: usize = periph::INDEX as usize;
@@ -1049,12 +1049,12 @@ impl PeripheralInt {
             }
             3 => state.pwm_stop(vm.stack_pop()),
             _ => {
-                vm.error = RuntimeError::UnimplementedInterruptFunc;
+                vm.error = RuntimeError::UnimplementedInterruptFunc(periph::NAME, op + periph::PWM);
                 return;
             }
         };
         if result.is_err() {
-            vm.error = RuntimeError::InterruptError;
+            vm.error = RuntimeError::InterruptError(periph::NAME, op + periph::PWM, msg::PWM_PIN);
         }
     }
 
@@ -1177,13 +1177,13 @@ impl PeripheralInt {
                     read.map(|_| ())
                 }
                 _ => {
-                    vm.error = RuntimeError::UnimplementedInterruptFunc;
+                    vm.error = RuntimeError::UnimplementedInterruptFunc(periph::NAME, op + periph::I2C);
                     Ok(())
                 }
             }
         })();
         if result.is_err() {
-            vm.error = RuntimeError::InterruptError;
+            vm.error = RuntimeError::InterruptError(periph::NAME, op + periph::I2C, msg::I2C_NOT_READY);
         }
     }
 
@@ -1259,13 +1259,13 @@ impl PeripheralInt {
                     sent
                 }
                 _ => {
-                    vm.error = RuntimeError::UnimplementedInterruptFunc;
+                    vm.error = RuntimeError::UnimplementedInterruptFunc(periph::NAME, op + periph::UART);
                     Ok(())
                 }
             }
         })();
         if result.is_err() {
-            vm.error = RuntimeError::InterruptError;
+            vm.error = RuntimeError::InterruptError(periph::NAME, op + periph::UART, msg::PORT_RANGE);
         }
     }
 
@@ -1294,12 +1294,12 @@ impl PeripheralInt {
                 push(vm, state.adc_read_scaled(pin, max))
             }
             _ => {
-                vm.error = RuntimeError::UnimplementedInterruptFunc;
+                vm.error = RuntimeError::UnimplementedInterruptFunc(periph::NAME, op + periph::ADC);
                 return;
             }
         };
         if result.is_err() {
-            vm.error = RuntimeError::InterruptError;
+            vm.error = RuntimeError::InterruptError(periph::NAME, op + periph::ADC, msg::PIN_RANGE);
         }
     }
 
@@ -1333,12 +1333,12 @@ impl PeripheralInt {
                 value.map(|_| ())
             }
             _ => {
-                vm.error = RuntimeError::UnimplementedInterruptFunc;
+                vm.error = RuntimeError::UnimplementedInterruptFunc(periph::NAME, op + periph::GPIO);
                 return;
             }
         };
         if result.is_err() {
-            vm.error = RuntimeError::InterruptError;
+            vm.error = RuntimeError::InterruptError(periph::NAME, op + periph::GPIO, msg::PIN_PORT_RANGE);
         }
     }
 }
@@ -1356,7 +1356,7 @@ impl SoftInterrupt for PeripheralInt {
             periph::ADC..periph::UART => self.adc(vm, op - periph::ADC),
             periph::UART..periph::I2C => self.uart(vm, op - periph::UART),
             periph::I2C.. => self.i2c(vm, op - periph::I2C),
-            _ => vm.error = RuntimeError::UnimplementedInterruptFunc,
+            _ => vm.error = RuntimeError::UnimplementedInterruptFunc(periph::NAME, op),
         }
     }
 }

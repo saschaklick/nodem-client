@@ -22,14 +22,20 @@ const TEXT: [u8; 3] = [120, 255, 120];
 pub struct TextOverlay {
     surface: Surface,
     fb: Vec<u8>,
+    /// Images already made, by text and colors: the window of the peripherals draws the same few
+    /// texts again and again, and making one is slow.
+    cache: std::collections::HashMap<(String, [u8; 3], [u8; 3]), std::rc::Rc<sdl2::surface::Surface<'static>>>,
 }
+
+/// The cache is emptied when it holds this many images (a counter that runs up fills it).
+const CACHE_LIMIT: usize = 512;
 
 impl TextOverlay {
     pub fn new() -> Self {
         let mut surface = Surface::new(std::ptr::slice_from_raw_parts_mut(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0), 0, 0);
         // the built-in package has the font
         surface.media.load_pkg(PKG_SYS.as_ptr(), PKG_SYS.len(), 0);
-        Self { surface, fb: Vec::new() }
+        Self { surface, fb: Vec::new(), cache: Default::default() }
     }
 
     /// `text` as RGB24 on a dark background, with its width and height in pixels.
@@ -61,16 +67,25 @@ impl TextOverlay {
 
     /// `text` as an SDL image.
     #[allow(dead_code)]
-    pub fn image(&mut self, text: &str) -> Option<sdl2::surface::Surface<'static>> {
+    pub fn image(&mut self, text: &str) -> Option<std::rc::Rc<sdl2::surface::Surface<'static>>> {
         self.image_with(text, BACKGROUND, TEXT)
     }
 
     /// `text` as an SDL image in the given colors.
-    pub fn image_with(&mut self, text: &str, background: [u8; 3], foreground: [u8; 3]) -> Option<sdl2::surface::Surface<'static>> {
+    pub fn image_with(&mut self, text: &str, background: [u8; 3], foreground: [u8; 3]) -> Option<std::rc::Rc<sdl2::surface::Surface<'static>>> {
+        let key = (text.to_string(), background, foreground);
+        if let Some(image) = self.cache.get(&key) {
+            return Some(image.clone());
+        }
         let (mut rgb, w, h) = self.render_with(text, background, foreground);
         let image = sdl2::surface::Surface::from_data(&mut rgb, w as u32, h as u32, w as u32 * 3, PixelFormatEnum::RGB24).ok()?;
         // a copy that owns its pixels
-        image.convert_format(PixelFormatEnum::RGB24).ok()
+        let image = std::rc::Rc::new(image.convert_format(PixelFormatEnum::RGB24).ok()?);
+        if self.cache.len() >= CACHE_LIMIT {
+            self.cache.clear();
+        }
+        self.cache.insert(key, image.clone());
+        Some(image)
     }
 }
 

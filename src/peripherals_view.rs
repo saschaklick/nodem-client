@@ -25,7 +25,7 @@ const STATUS_HEIGHT: i32 = 18;
 /// Window pixels per pixel of the system font.
 const TEXT_SCALE: i32 = 2;
 /// The window is not drawn more often than this when a program flips a pin all the time.
-const MIN_INTERVAL: Duration = Duration::from_millis(16);
+const MIN_INTERVAL: Duration = Duration::from_millis(33);
 
 const BACKDROP: [u8; 3] = [24, 24, 27];
 const TILE_BG: [u8; 3] = [38, 38, 42];
@@ -185,8 +185,9 @@ impl PeripheralsView {
                     WindowEvent::Close => self.close = true,
                     WindowEvent::FocusLost => self.release(),
                     WindowEvent::Leave => self.set_hover(None),
-                    // for a window manager that still minimizes it
-                    WindowEvent::Minimized => self.window.restore(),
+                    // not restored here: SDL waits for the window manager to do it, and when that
+                    // does not answer, the whole program (the cloud included) waits with it
+                    WindowEvent::Minimized => {}
                     WindowEvent::Moved(..) if self.opened.elapsed() >= SETTLE => self.note_moved(),
                     WindowEvent::Exposed | WindowEvent::Shown | WindowEvent::Restored | WindowEvent::SizeChanged(..) | WindowEvent::Resized(..) => self.stale = true,
                     _ => {}

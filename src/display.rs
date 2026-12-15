@@ -150,7 +150,7 @@ fn render_panel(fb: &[u8], fb_w: u16, fb_h: u16, mapping: Mapping, panel_w: u16,
         } else {
             let row = &scratch.decoded[fy as usize * fw * 3..][..fw * 3];
             for &fx in &scratch.columns {
-                match row.get(fx as usize * 3..fx as usize * 3 + 3).filter(|_| fx >= 0) {
+                match (fx >= 0).then(|| row.get(fx as usize * 3..fx as usize * 3 + 3)).flatten() {
                     Some(rgb) => out.extend_from_slice(rgb),
                     None => out.extend_from_slice(&outside),
                 }
@@ -183,7 +183,7 @@ fn render_frame(panel_w: u16, panel_h: u16, phase: u32, colors: &Colors, outside
 }
 
 /// What the output shows: the RGB24 image of size `panel_size()`.
-fn render(fb: &[u8], fb_w: u16, fb_h: u16, mapping: Option<Mapping>, panel: (u16, u16), phase: u32, colors: &Colors, outside: [u8; 3], scratch: &mut Scratch, out: &mut Vec<u8>) {
+pub(crate) fn render(fb: &[u8], fb_w: u16, fb_h: u16, mapping: Option<Mapping>, panel: (u16, u16), phase: u32, colors: &Colors, outside: [u8; 3], scratch: &mut Scratch, out: &mut Vec<u8>) {
     debug_assert!(fb.len() == framebuffer_size(fb_w, fb_h));
     match mapping {
         Some(mapping) => render_panel(fb, fb_w, fb_h, mapping, panel.0, panel.1, colors, outside, scratch, out),

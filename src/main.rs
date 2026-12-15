@@ -6,6 +6,7 @@ mod config;
 mod control;
 mod device;
 mod display;
+mod fbdev;
 mod menu;
 #[cfg(feature = "sdl2")]
 mod overlay;
@@ -579,6 +580,14 @@ fn open_display(title: &str, args: &Args, output: &mut config::OutputConfig, siz
     Ok(display)
 }
 
+/// Opens the framebuffer device the output names, with the colors the client keeps for it.
+fn open_fb(output: &config::OutputConfig, control: &ClientControl) -> Result<fbdev::FbOutput, String> {
+    let mut fb = fbdev::FbOutput::open(output)?;
+    fb.set_background_color(control.background_color());
+    fb.set_colors(control.colors_config());
+    Ok(fb)
+}
+
 fn run(args: Args) -> Result<(), String> {
     if !args.conf.is_dir() {
         return Err(format!("{}: conf dir does not exist", args.conf.display()));
@@ -651,6 +660,8 @@ fn run(args: Args) -> Result<(), String> {
     // no screen is not an error: the client runs (control interface, cloud, programs) and looks again
     // every SCREEN_RETRY, using the resolution the screen reports once there is one
     let mut display: Option<Display> = None;
+    // the output "fb:<n>" is a framebuffer device instead of a window: there is one or the other
+    let mut fb: Option<fbdev::FbOutput> = None;
     let mut next_screen_try = Instant::now();
     let mut screen_missing_logged = false;
 
@@ -664,11 +675,15 @@ fn run(args: Args) -> Result<(), String> {
             log::info!("stopping");
             return Ok(());
         }
-        if display.is_none() && Instant::now() >= next_screen_try {
-            match open_display(&title, &args, &mut output, (nodem.width, nodem.height), &mut device, &mut control) {
-                Ok(opened) => {
+        if display.is_none() && fb.is_none() && Instant::now() >= next_screen_try {
+            let attempt = if output.is_fb() {
+                open_fb(&output, &control).map(|opened| fb = Some(opened))
+            } else {
+                open_display(&title, &args, &mut output, (nodem.width, nodem.height), &mut device, &mut control).map(|opened| display = Some(opened))
+            };
+            match attempt {
+                Ok(()) => {
                     log::info!("screen available: output {}", output.format());
-                    display = Some(opened);
                     next_frame = Instant::now();
                 }
                 Err(e) => {
@@ -742,9 +757,21 @@ fn run(args: Args) -> Result<(), String> {
                     display.set_menu_driver(control.menu_config());
                 }
             }
+            if let Some(fb) = fb.as_mut() {
+                fb.set_background_color(control.background_color());
+                fb.set_colors(control.colors_config());
+            }
             // --screen holds for the whole run
             if args.screen.is_none() {
                 output = control.output_config();
+                // from a window to a framebuffer device, back, or to another device: what is open is closed,
+                // and the output opened again
+                if (display.is_some() && output.is_fb()) || fb.as_ref().is_some_and(|f| !f.is_for(&output)) {
+                    display = None;
+                    fb = None;
+                    next_screen_try = Instant::now();
+                    screen_missing_logged = false;
+                }
                 if let Some(display) = display.as_mut() {
                     if let Err(e) = display.apply(&output) {
                         log::error!("output {}: {e}", output.format());
@@ -757,6 +784,10 @@ fn run(args: Args) -> Result<(), String> {
             if !display.poll_events() {
                 return Ok(());
             }
+        }
+        // the window of a framebuffer in memory is closed like any other
+        if fb.as_mut().is_some_and(|f| !f.poll()) {
+            return Ok(());
         }
         #[cfg(feature = "peripherals")]
         {
@@ -806,6 +837,10 @@ fn run(args: Args) -> Result<(), String> {
                 display.count_frame();
             }
             frames = frames.wrapping_add(1);
+        }
+        if let Some(fb) = fb.as_mut().filter(|_| frame_due) {
+            let (frame, width, height) = device.frame();
+            fb.present(frame, width, height, nodem.output, frames / 3);
         }
         // the window follows the frames; it is drawn without one only for what is not up to nodem
         // (uncovered, a menu): not more often than 60 times a second

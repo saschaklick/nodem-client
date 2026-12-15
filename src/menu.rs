@@ -182,15 +182,19 @@ pub fn default_items(screens: &[String], output: &OutputConfig, info: &Info, sta
         OutputConfig::Window { frame: true, .. } => "frame",
         OutputConfig::Window { .. } => "window",
         OutputConfig::Screen { .. } => "screen",
+        OutputConfig::Fb { .. } => "fb",
     };
+    // a framebuffer device is no screen of the window kinds: they start at the first one
+    let current_screen = if output.is_fb() { "0".to_string() } else { output.screen().to_string() };
     // the kind and the screen are changed one at a time, the other stays as it is
     let types = ["window", "frame", "screen"]
         .into_iter()
         .zip(["Window", "Frame", "Fullscreen"])
-        .map(|(value, label)| Item::command(label, format!("#output,{value}:{}", output.screen())).checked(kind == value))
+        .map(|(value, label)| Item::command(label, format!("#output,{value}:{current_screen}")).checked(kind == value))
         .collect();
     let on_screens = screens
         .iter()
+        .filter(|_| !output.is_fb())
         .filter_map(|line| {
             let (n, rest) = line.split_once(": ")?;
             Some(Item::command(format!("{n}: {rest}"), format!("#output,{kind}:{n}")).checked(is_screen(line, output.screen())))

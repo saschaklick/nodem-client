@@ -40,7 +40,7 @@ fn state_of(wpa_state: &str) -> &'static str {
 }
 
 /// Address and mask of `ip -o -4 addr show`: "2: wlan0 inet 192.168.1.5/24 brd ...".
-fn address_of(text: &str) -> Option<(String, String)> {
+pub(crate) fn address_of(text: &str) -> Option<(String, String)> {
     let cidr = text.split_whitespace().skip_while(|w| *w != "inet").nth(1)?;
     let (ip, bits) = cidr.split_once('/')?;
     let bits: u32 = bits.parse().ok().filter(|b| *b <= 32)?;
@@ -54,7 +54,7 @@ fn signal_of(text: &str) -> Option<String> {
 }
 
 /// The gateway of `ip -4 route show default`: "default via 192.168.1.1 dev wlan0".
-fn gateway_of(text: &str) -> Option<String> {
+pub(crate) fn gateway_of(text: &str) -> Option<String> {
     text.split_whitespace().skip_while(|w| *w != "via").nth(1).map(str::to_string)
 }
 

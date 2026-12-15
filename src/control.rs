@@ -12,7 +12,7 @@ use nodem_rs::media::Media;
 use crate::cloud;
 use crate::config::{self, Colors, Corner, MenuDriver, NodemConfig, OutputConfig};
 use crate::store::{PKG_CAPACITY, Store};
-use crate::wifi;
+use crate::{eth, wifi};
 
 const REG_CODE_LEN: usize = 6;
 const DEVICE_NAME_LEN: std::ops::RangeInclusive<usize> = 3..=64;
@@ -274,7 +274,7 @@ impl ClientControl {
         NO_INPUT
     }
 
-    /// "#stat": the ping interval, the wifi, the cloud and the output, one line each.
+    /// "#stat": the ping interval, the wifi, the ethernet, the cloud and the output, one line each.
     fn stat(&self, res: &mut dyn Write) {
         let ping = self.store.get_i32("ping").unwrap_or(PING_DEFAULT_SECS);
         let _ = write!(res, "dev,{ping},\r\n");
@@ -282,8 +282,11 @@ impl ClientControl {
         // "wifi,<status>,<ssid>,<ip>,<mask>,<gateway>,<rssi>,": what the OS says of its wifi interface
         let _ = write!(res, "wifi,{}\r\n", wifi::status(&self.wifi_interface()).stat_fields());
 
+        // "eth,<status>,<interface>,<ip>,<mask>,<gateway>,<speed in Mbit/s>,": the first wired interface of the OS
+        let _ = write!(res, "eth,{}\r\n", eth::status(self.store.get_str("eth_if")).stat_fields());
+
         // "cloud,<registration>,<connection>,<server address>,<name>,"
-        let registered = self.store.get_str("device_id").is_some_and(|id| !id.is_empty());
+        let registered = self.store.get_str("device_secret").is_some_and(|s| !s.is_empty());
         let connection = self.cloud.as_ref().and_then(|c| c.lock().ok().map(|c| c.connection)).unwrap_or("disconnected");
         let _ = write!(
             res,

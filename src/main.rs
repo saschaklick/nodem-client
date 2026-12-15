@@ -11,6 +11,7 @@ mod menu;
 mod overlay;
 mod store;
 mod wifi;
+mod eth;
 #[cfg(feature = "vm")]
 mod time;
 mod pidfile;

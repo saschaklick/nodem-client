@@ -536,6 +536,46 @@ fn choose_instance(args: &Args, tls: &Result<std::sync::Arc<rustls::ClientConfig
     }
 }
 
+/// How often a missing screen is looked for again.
+const SCREEN_RETRY: Duration = Duration::from_secs(5);
+
+/// Opens the screen the output asks for and hands it everything the client keeps for it. `Err`: there is
+/// none (yet): like an OLED that is not connected to the firmware, the client then runs without and tries
+/// again later.
+fn open_display(title: &str, args: &Args, output: &mut config::OutputConfig, size: (u16, u16), device: &mut Device, control: &mut ClientControl) -> Result<Display, String> {
+    let mut display = match Display::new(title, args.scale, output, size) {
+        Ok(display) => display,
+        // a stored output that is gone (another screen) must not keep the client from starting
+        Err(e) if args.screen.is_none() && output.format() != config::OUTPUT_DEFAULT => {
+            let default = config::OutputConfig::parse(config::OUTPUT_DEFAULT).expect("valid default");
+            let display = Display::new(title, args.scale, &default, size).map_err(|_| e.clone())?;
+            log::error!("output {}: {e}, using {}", output.format(), config::OUTPUT_DEFAULT);
+            *output = default;
+            display
+        }
+        Err(e) => return Err(e),
+    };
+
+    display.set_info(device.info(control));
+    #[cfg(feature = "peripherals")]
+    {
+        display.set_peripherals(device.peripherals());
+        display.set_peripherals_place(control.store.get_str(config::PERIPHERALS_POSITION_KEY).and_then(config::parse_place));
+        if args.peripherals {
+            display.open_peripherals();
+        }
+    }
+    #[cfg(not(feature = "peripherals"))]
+    if args.peripherals {
+        log::warn!("--peripherals: this build has no peripherals feature");
+    }
+    display.set_menu_driver(args.menu.unwrap_or_else(|| control.menu_config()));
+    display.set_background_color(control.background_color());
+    display.set_colors(control.colors_config());
+    display.set_overlay(control.overlay_config());
+    Ok(display)
+}
+
 fn run(args: Args) -> Result<(), String> {
     if !args.conf.is_dir() {
         return Err(format!("{}: conf dir does not exist", args.conf.display()));
@@ -603,37 +643,13 @@ fn run(args: Args) -> Result<(), String> {
 
     let mut device = Device::boot(&mut control, args.start);
     let mut nodem = control.nodem_config();
-    let size = (nodem.width, nodem.height);
     // the window is titled with the name of the instance (its directory)
     let title = Some(control.store.name()).filter(|n| !n.is_empty()).unwrap_or_else(|| "nodem".to_string());
-    let mut display = match Display::new(&title, args.scale, &output, size) {
-        Ok(display) => display,
-        // a stored output that is gone (another screen) must not keep the client from starting
-        Err(e) if args.screen.is_none() => {
-            log::error!("output {}: {e}, using {}", output.format(), config::OUTPUT_DEFAULT);
-            output = config::OutputConfig::parse(config::OUTPUT_DEFAULT).expect("valid default");
-            Display::new(&title, args.scale, &output, size)?
-        }
-        Err(e) => return Err(e),
-    };
-
-    display.set_info(device.info(&mut control));
-    #[cfg(feature = "peripherals")]
-    {
-        display.set_peripherals(device.peripherals());
-        display.set_peripherals_place(control.store.get_str(config::PERIPHERALS_POSITION_KEY).and_then(config::parse_place));
-        if args.peripherals {
-            display.open_peripherals();
-        }
-    }
-    #[cfg(not(feature = "peripherals"))]
-    if args.peripherals {
-        log::warn!("--peripherals: this build has no peripherals feature");
-    }
-    display.set_menu_driver(args.menu.unwrap_or_else(|| control.menu_config()));
-    display.set_background_color(control.background_color());
-    display.set_colors(control.colors_config());
-    display.set_overlay(control.overlay_config());
+    // no screen is not an error: the client runs (control interface, cloud, programs) and looks again
+    // every SCREEN_RETRY, using the resolution the screen reports once there is one
+    let mut display: Option<Display> = None;
+    let mut next_screen_try = Instant::now();
+    let mut screen_missing_logged = false;
 
     let mut restart = false;
     let mut quit = false;
@@ -644,6 +660,24 @@ fn run(args: Args) -> Result<(), String> {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             log::info!("stopping");
             return Ok(());
+        }
+        if display.is_none() && Instant::now() >= next_screen_try {
+            match open_display(&title, &args, &mut output, (nodem.width, nodem.height), &mut device, &mut control) {
+                Ok(opened) => {
+                    log::info!("screen available: output {}", output.format());
+                    display = Some(opened);
+                    next_frame = Instant::now();
+                }
+                Err(e) => {
+                    if !screen_missing_logged {
+                        log::warn!("no screen ({e}); running without, looking again every {} s", SCREEN_RETRY.as_secs());
+                        screen_missing_logged = true;
+                    } else {
+                        log::debug!("still no screen: {e}");
+                    }
+                    next_screen_try = Instant::now() + SCREEN_RETRY;
+                }
+            }
         }
         if let Some(addr) = tcp.poll(&mut device, &mut control) {
             log::info!("listening on tcp {addr}");
@@ -675,14 +709,18 @@ fn run(args: Args) -> Result<(), String> {
             control.ensure_defaults();
             device = Device::boot(&mut control, args.start);
             nodem = control.nodem_config();
-            display.set_info(device.info(&mut control));
-            #[cfg(feature = "peripherals")]
-            display.set_peripherals(device.peripherals());
+            if let Some(display) = display.as_mut() {
+                display.set_info(device.info(&mut control));
+                #[cfg(feature = "peripherals")]
+                display.set_peripherals(device.peripherals());
+            }
             next_frame = Instant::now();
         }
         if control.take_pkg_ready() {
             device.load_pkg(&mut control);
-            display.set_info(device.info(&mut control));
+            if let Some(display) = display.as_mut() {
+                display.set_info(device.info(&mut control));
+            }
             next_frame = Instant::now();
         }
         if control.take_display_changed() {
@@ -692,40 +730,51 @@ fn run(args: Args) -> Result<(), String> {
                 next_frame = Instant::now();
             }
             nodem = config;
-            display.set_background_color(control.background_color());
-            display.set_colors(control.colors_config());
-            display.set_overlay(control.overlay_config());
-            // --menu holds for the whole run
-            if args.menu.is_none() {
-                display.set_menu_driver(control.menu_config());
+            if let Some(display) = display.as_mut() {
+                display.set_background_color(control.background_color());
+                display.set_colors(control.colors_config());
+                display.set_overlay(control.overlay_config());
+                // --menu holds for the whole run
+                if args.menu.is_none() {
+                    display.set_menu_driver(control.menu_config());
+                }
             }
             // --screen holds for the whole run
             if args.screen.is_none() {
                 output = control.output_config();
-                if let Err(e) = display.apply(&output) {
-                    log::error!("output {}: {e}", output.format());
+                if let Some(display) = display.as_mut() {
+                    if let Err(e) = display.apply(&output) {
+                        log::error!("output {}: {e}", output.format());
+                    }
                 }
             }
         }
 
-        if !display.poll_events() {
-            return Ok(());
+        if let Some(display) = display.as_mut() {
+            if !display.poll_events() {
+                return Ok(());
+            }
         }
         #[cfg(feature = "peripherals")]
         {
-            if control.take_peripherals() {
-                display.open_peripherals();
-            }
-            display.update_peripherals();
-            // the window of the peripherals that was moved keeps its place
-            if let Some(place) = display.take_peripherals_moved() {
-                let _ = control.store.set_str(config::PERIPHERALS_POSITION_KEY, &config::format_place(place));
+            let open = control.take_peripherals();
+            if let Some(display) = display.as_mut() {
+                if open {
+                    display.open_peripherals();
+                }
+                display.update_peripherals();
+                // the window of the peripherals that was moved keeps its place
+                if let Some(place) = display.take_peripherals_moved() {
+                    let _ = control.store.set_str(config::PERIPHERALS_POSITION_KEY, &config::format_place(place));
+                }
             }
         }
-        display.set_status(control.status_shown());
-        display.set_online(control.online_status());
+        if let Some(display) = display.as_mut() {
+            display.set_status(control.status_shown());
+            display.set_online(control.online_status());
+        }
         // something picked from the context menu is a command like any other
-        match display.take_picked() {
+        match display.as_mut().and_then(|d| d.take_picked()) {
             Some(menu::Action::Quit) => return Ok(()),
             Some(menu::Action::Command(command)) => {
                 let mut reply = String::new();
@@ -735,7 +784,7 @@ fn run(args: Args) -> Result<(), String> {
             None => {}
         }
         // a frame that was dragged somewhere keeps its place
-        if let Some(moved) = display.take_moved() {
+        if let Some(moved) = display.as_mut().and_then(|d| d.take_moved()) {
             if args.screen.is_none() {
                 control.store_output(&moved);
             }
@@ -750,12 +799,14 @@ fn run(args: Args) -> Result<(), String> {
         if frame_due {
             device.run(&mut control);
             next_frame = now + Duration::from_millis(device.period_ms() as u64);
-            display.count_frame();
+            if let Some(display) = display.as_mut() {
+                display.count_frame();
+            }
             frames = frames.wrapping_add(1);
         }
         // the window follows the frames; it is drawn without one only for what is not up to nodem
         // (uncovered, a menu): not more often than 60 times a second
-        if frame_due || (display.wants_present() && now >= next_ui) {
+        if let Some(display) = display.as_mut().filter(|d| frame_due || (d.wants_present() && now >= next_ui)) {
             let (frame, width, height) = device.frame();
             display.present(frame, width, height, nodem.output, frames / 3);
             next_ui = now + Duration::from_millis(16);

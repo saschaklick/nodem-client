@@ -1016,22 +1016,105 @@ fn key_code(_name: &str) -> Option<i32> {
 }
 
 /// The bits of an atom, without sign extension.
-fn unsigned(atom: VMAtom) -> u32 {
+pub(crate) fn unsigned(atom: VMAtom) -> u32 {
     atom as u32 & ((1u64 << VMAtom::BITS) - 1) as u32
 }
 
-/// The VM's periph interrupt, backed by the simulated peripherals.
+/// What the periph interrupt needs of the peripherals behind it: the simulated ones (`State`), or the real
+/// hardware of the machine (`rpi`). Every function is the one of the same name of the interrupt, and an
+/// `Err` is a call the program should not make: it ends it with an error.
+pub trait Hw {
+    fn setup(&mut self, pin: VMAtom, mode: VMAtom) -> Result<(), ()>;
+    fn set_pull(&mut self, pin: VMAtom, pull: VMAtom) -> Result<(), ()>;
+    fn write(&mut self, pin: VMAtom, high: bool) -> Result<(), ()>;
+    fn toggle(&mut self, pin: VMAtom) -> Result<(), ()>;
+    fn read(&mut self, pin: VMAtom) -> Result<bool, ()>;
+    fn write_mask(&mut self, port: VMAtom, mask: VMAtom, values: VMAtom) -> Result<(), ()>;
+    fn read_mask(&mut self, port: VMAtom, mask: VMAtom) -> Result<VMAtom, ()>;
+    fn pwm_setup(&mut self, pin: VMAtom, frequency: VMAtom) -> Result<VMAtom, ()>;
+    fn pwm_duty(&mut self, pin: VMAtom, value: VMAtom, max: VMAtom) -> Result<(), ()>;
+    fn pwm_pulse(&mut self, pin: VMAtom, microseconds: VMAtom) -> Result<(), ()>;
+    fn pwm_stop(&mut self, pin: VMAtom) -> Result<(), ()>;
+    fn adc_setup(&mut self, pin: VMAtom, bits: VMAtom) -> Result<VMAtom, ()>;
+    fn adc_reference(&mut self, reference: VMAtom) -> Result<(), ()>;
+    fn adc_read(&mut self, pin: VMAtom) -> Result<VMAtom, ()>;
+    fn adc_read_mv(&mut self, pin: VMAtom) -> Result<VMAtom, ()>;
+    fn adc_read_scaled(&mut self, pin: VMAtom, max: VMAtom) -> Result<VMAtom, ()>;
+    fn uart_setup(&mut self, port: VMAtom, baud: VMAtom, config: VMAtom) -> Result<(), ()>;
+    fn uart_available(&mut self, port: VMAtom) -> Result<VMAtom, ()>;
+    fn uart_take(&mut self, port: VMAtom, max: usize) -> Result<Vec<u8>, ()>;
+    fn uart_send(&mut self, port: VMAtom, bytes: &[u8]) -> Result<(), ()>;
+    /// How many bytes `uart_write_available` says fit.
+    fn uart_room(&mut self, port: VMAtom) -> Result<VMAtom, ()>;
+    fn i2c_setup(&mut self, port: VMAtom, speed: VMAtom) -> Result<(), ()>;
+    /// The bytes read, or the negative status of the transfer.
+    fn i2c_transfer(&mut self, port: VMAtom, address: VMAtom, write: &[u8], read: usize) -> Result<Result<Vec<u8>, VMAtom>, ()>;
+}
+
+impl Hw for State {
+    fn setup(&mut self, pin: VMAtom, mode: VMAtom) -> Result<(), ()> { State::setup(self, pin, mode) }
+    fn set_pull(&mut self, pin: VMAtom, pull: VMAtom) -> Result<(), ()> { State::set_pull(self, pin, pull) }
+    fn write(&mut self, pin: VMAtom, high: bool) -> Result<(), ()> { State::write(self, pin, high) }
+    fn toggle(&mut self, pin: VMAtom) -> Result<(), ()> { State::toggle(self, pin) }
+    fn read(&mut self, pin: VMAtom) -> Result<bool, ()> { State::read(self, pin) }
+    fn write_mask(&mut self, port: VMAtom, mask: VMAtom, values: VMAtom) -> Result<(), ()> { State::write_mask(self, port, mask, values) }
+    fn read_mask(&mut self, port: VMAtom, mask: VMAtom) -> Result<VMAtom, ()> { State::read_mask(self, port, mask) }
+    fn pwm_setup(&mut self, pin: VMAtom, frequency: VMAtom) -> Result<VMAtom, ()> { State::pwm_setup(self, pin, frequency) }
+    fn pwm_duty(&mut self, pin: VMAtom, value: VMAtom, max: VMAtom) -> Result<(), ()> { State::pwm_duty(self, pin, value, max) }
+    fn pwm_pulse(&mut self, pin: VMAtom, microseconds: VMAtom) -> Result<(), ()> { State::pwm_pulse(self, pin, microseconds) }
+    fn pwm_stop(&mut self, pin: VMAtom) -> Result<(), ()> { State::pwm_stop(self, pin) }
+    fn adc_setup(&mut self, pin: VMAtom, bits: VMAtom) -> Result<VMAtom, ()> { State::adc_setup(self, pin, bits) }
+    fn adc_reference(&mut self, reference: VMAtom) -> Result<(), ()> { State::adc_reference(self, reference) }
+    fn adc_read(&mut self, pin: VMAtom) -> Result<VMAtom, ()> { State::adc_read(self, pin) }
+    fn adc_read_mv(&mut self, pin: VMAtom) -> Result<VMAtom, ()> { State::adc_read_mv(self, pin) }
+    fn adc_read_scaled(&mut self, pin: VMAtom, max: VMAtom) -> Result<VMAtom, ()> { State::adc_read_scaled(self, pin, max) }
+    fn uart_setup(&mut self, port: VMAtom, baud: VMAtom, config: VMAtom) -> Result<(), ()> { State::uart_setup(self, port, baud, config) }
+    fn uart_available(&mut self, port: VMAtom) -> Result<VMAtom, ()> { State::uart_available(self, port) }
+    fn uart_take(&mut self, port: VMAtom, max: usize) -> Result<Vec<u8>, ()> { State::uart_take(self, port, max) }
+    fn uart_send(&mut self, port: VMAtom, bytes: &[u8]) -> Result<(), ()> { State::uart_send(self, port, bytes) }
+    fn uart_room(&mut self, port: VMAtom) -> Result<VMAtom, ()> { self.uart_tx(port).map(|_| UART_ROOM) }
+    fn i2c_setup(&mut self, port: VMAtom, speed: VMAtom) -> Result<(), ()> { State::i2c_setup(self, port, speed) }
+    fn i2c_transfer(&mut self, port: VMAtom, address: VMAtom, write: &[u8], read: usize) -> Result<Result<Vec<u8>, VMAtom>, ()> { State::i2c_transfer(self, port, address, write, read) }
+}
+
+/// What a `PeripheralInt` works on.
+enum Source {
+    Simulated(Shared),
+    Hardware(Box<dyn Hw>),
+}
+
+/// Takes the peripherals of `$self` as `$state`: locked for the simulated ones, as they are for the hardware.
+macro_rules! hw {
+    ($self:ident, $state:ident) => {
+        let mut guard;
+        let $state: &mut dyn Hw = match &mut $self.source {
+            Source::Simulated(shared) => {
+                guard = lock(shared);
+                &mut *guard
+            }
+            Source::Hardware(hw) => hw.as_mut(),
+        };
+    };
+}
+
+/// The VM's periph interrupt, backed by the simulated peripherals or by real hardware.
 pub struct PeripheralInt {
-    shared: Shared,
+    source: Source,
 }
 
 impl PeripheralInt {
     pub fn new(shared: Shared) -> Self {
-        Self { shared }
+        Self { source: Source::Simulated(shared) }
+    }
+
+    /// The interrupt of real peripherals.
+    #[cfg(feature = "rpi")]
+    pub fn hardware(hw: Box<dyn Hw>) -> Self {
+        Self { source: Source::Hardware(hw) }
     }
 
     fn pwm(&mut self, vm: &mut VirtMach, op: VMAtom) {
-        let mut state = lock(&self.shared);
+        hw!(self, state);
         let result = match op {
             0 => {
                 let (pin, frequency) = (vm.stack_pop(), vm.stack_pop());
@@ -1059,7 +1142,7 @@ impl PeripheralInt {
     }
 
     fn i2c(&mut self, vm: &mut VirtMach, op: VMAtom) {
-        let mut state = lock(&self.shared);
+        hw!(self, state);
         // the result of a transfer as the program sees it: the count of bytes, or a negative status
         let count = |result: Result<Result<Vec<u8>, VMAtom>, ()>, n: usize| result.map(|r| r.map_or_else(|status| status, |_| n as VMAtom));
         let result: Result<(), ()> = (|| {
@@ -1188,7 +1271,7 @@ impl PeripheralInt {
     }
 
     fn uart(&mut self, vm: &mut VirtMach, op: VMAtom) {
-        let mut state = lock(&self.shared);
+        hw!(self, state);
         let result: Result<(), ()> = (|| {
             match op {
                 0 => {
@@ -1211,7 +1294,7 @@ impl PeripheralInt {
                 }
                 4 => {
                     let port = vm.stack_pop();
-                    let room = state.uart_tx(port).map(|_| UART_ROOM);
+                    let room = state.uart_room(port);
                     vm.stack_push(room.unwrap_or(0));
                     room.map(|_| ())
                 }
@@ -1270,7 +1353,7 @@ impl PeripheralInt {
     }
 
     fn adc(&mut self, vm: &mut VirtMach, op: VMAtom) {
-        let mut state = lock(&self.shared);
+        hw!(self, state);
         let push = |vm: &mut VirtMach, value: Result<VMAtom, ()>| {
             vm.stack_push(value.unwrap_or(0));
             value.map(|_| ())
@@ -1304,7 +1387,7 @@ impl PeripheralInt {
     }
 
     fn gpio(&mut self, vm: &mut VirtMach, op: VMAtom) {
-        let mut state = lock(&self.shared);
+        hw!(self, state);
         let result = match op {
             0 | 1 => {
                 let (pin, value) = (vm.stack_pop(), vm.stack_pop());

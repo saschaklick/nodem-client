@@ -20,6 +20,8 @@ mod lineedit;
 #[cfg(feature = "peripherals")]
 #[cfg_attr(not(feature = "sdl2"), allow(dead_code))] // the window is what shows the rest
 mod int_periph;
+#[cfg(all(feature = "rpi", target_os = "linux"))]
+mod rpi;
 #[cfg(all(feature = "peripherals", feature = "sdl2"))]
 mod peripherals_view;
 #[cfg(feature = "peripherals")]

@@ -22,6 +22,10 @@ sdl2 = ["dep:sdl2"]
 # window of their own (needs sdl2 for that) opened with the menu entry Peripherals
 peripherals = ["vm", "dep:serde", "dep:serde_json", "dep:toml"]
 
+# The periph interrupt on the hardware of a Raspberry Pi (gpio, i2c, uart, pwm of the kernel), instead of the
+# simulated peripherals. Linux only.
+rpi = ["peripherals"]
+
 [dependencies]
 crossterm = "0.29.0"
 ctrlc = { version = "3", features = ["termination"] }
@@ -34,6 +38,9 @@ serde = { version = "1.0.229", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
 toml = { version = "0.9", optional = true }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 winresource = "0.1.34"

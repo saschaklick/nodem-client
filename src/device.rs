@@ -59,8 +59,39 @@ impl Device {
             env.set_vm_interrupt(crate::time::INDEX, Box::new(crate::time::Time));
             env.vm_gate = Some(crate::time::gate);
         }
+        // the real peripherals of a Raspberry Pi: with `periph=hw` in the config, or when there is no peripherals.json
+        // to simulate (`periph=sim` keeps the simulation); what has no hardware stays as it was
+        #[cfg(all(feature = "rpi", target_os = "linux"))]
+        let hardware = {
+            let setting = control.store.get_str("periph").unwrap_or("auto");
+            let wanted = match setting {
+                "hw" => true,
+                "sim" => false,
+                _ => control.store.find_file("peripherals.json").is_none(),
+            };
+            wanted
+                && match crate::rpi::Rpi::open(&control.store) {
+                    Ok(rpi) => {
+                        env.set_vm_interrupt(crate::int_periph::INDEX, Box::new(crate::int_periph::PeripheralInt::hardware(Box::new(rpi))));
+                        log::info!("periph: the hardware of the Raspberry Pi");
+                        true
+                    }
+                    Err(e) if setting == "hw" => {
+                        log::error!("periph=hw: {e}");
+                        false
+                    }
+                    Err(e) => {
+                        log::debug!("no hardware peripherals: {e}");
+                        false
+                    }
+                }
+        };
+        #[cfg(not(all(feature = "rpi", target_os = "linux")))]
+        let hardware = false;
         #[cfg(feature = "peripherals")]
-        let peripherals = match crate::int_periph::State::load(&control.store) {
+        let peripherals = if hardware { Ok(None) } else { crate::int_periph::State::load(&control.store) };
+        #[cfg(feature = "peripherals")]
+        let peripherals = match peripherals {
             Ok(Some(shared)) => {
                 env.set_vm_interrupt(crate::int_periph::INDEX, Box::new(crate::int_periph::PeripheralInt::new(shared.clone())));
                 log::info!("{} simulated peripherals", crate::int_periph::lock(&shared).peripherals.len());

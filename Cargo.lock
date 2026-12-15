@@ -401,6 +401,7 @@ dependencies = [
  "crossterm",
  "ctrlc",
  "interprocess",
+ "libc",
  "log",
  "nodem-rs",
  "rustls",

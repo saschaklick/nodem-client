@@ -10,6 +10,7 @@ mod menu;
 #[cfg(feature = "sdl2")]
 mod overlay;
 mod store;
+mod wifi;
 #[cfg(feature = "vm")]
 mod time;
 mod pidfile;
@@ -55,7 +56,7 @@ OPTIONS:
                         and the instances [default: $NODEM_CLIENT_CONF, else conf/ of the source tree]
       --register        register a new instance, even if there are some
       --code <CODE>     registration code [default: reg_code of the conf dir's config]
-      --name <NAME>     name to register as [default: device_name of the conf dir's config]
+      --name <NAME>     name to register as [default: name of the conf dir's config, else a random Nodem-xxxxxx]
       --host <HOST>     cloud host[:port] [default: cloud_host of the conf dir's config]
       --page <N>        show page N after the intro [default: page 0, else program 0]
       --program <N>     run program N after the intro instead
@@ -82,7 +83,7 @@ OPTIONS:
   -h, --help            show this help
 
 Commands (one per line, answered with \"#<code>\" - 0 is ok): the commands of nodem-rs itself
-(page=, xml=, vm.*, info, pkg, ...) and #reset, #reg, #host, #ping, #status, #nvs, #stat, #output,
+(page=, xml=, vm.*, info, pkg, ...) and #reset, #reg, #host, #wifi, #ping, #status, #nvs, #stat, #output,
 #hub75, #nodem and #cfg as on the nodem-nrf9151. The cloud sends them over its websocket too.
 ";
 
@@ -416,13 +417,18 @@ fn random_device_id() -> String {
 /// Registers the instance of `store` with the cloud, as the name of its directory, with the
 /// registration code of the conf dir's config (or --code); the credentials are kept in it.
 fn register_existing(args: &Args, tls: &Result<std::sync::Arc<rustls::ClientConfig>, String>, store: &mut Store, dir_name: &str) -> Result<(), String> {
+    // the name is the config's, else the directory's, and is kept in the config from now on
+    if store.get_str("name").is_none_or(str::is_empty) {
+        store.set_str("name", dir_name).map_err(|e| e.to_string())?;
+    }
     let pick = |option: &Option<String>, key: &str| option.clone().or_else(|| store.get_str(key).map(str::to_string)).filter(|v| !v.is_empty());
     let code = pick(&args.code, "reg_code").ok_or("no registration code (reg_code in the conf dir's config, or --code)")?;
     let host = pick(&args.host, "cloud_host").ok_or("no cloud host (cloud_host in the config, or --host)")?;
     let tls = tls.as_ref().map_err(|e| e.clone())?;
     let serial = store.get_str("serial").filter(|s| !s.is_empty()).map_or_else(new_serial, str::to_string);
     log::info!("instance {dir_name} is not registered yet: registering at {host} as {dir_name:?}");
-    let credentials = cloud::register(&host, tls, &code, &serial, dir_name)?;
+    let name = store.name();
+    let credentials = cloud::register(&host, tls, &code, &serial, &name)?;
     for (key, value) in [("device_id", &credentials.id), ("device_secret", &credentials.secret), ("device_name", &credentials.name), ("serial", &serial), ("cloud_host", &host)] {
         store.set_str(key, value).map_err(|e| e.to_string())?;
     }
@@ -435,21 +441,27 @@ fn register_existing(args: &Args, tls: &Result<std::sync::Arc<rustls::ClientConf
 /// the user is warned. An instance without a name gets the directory's too.
 fn prepare_unregistered(args: &Args, tls: &Result<std::sync::Arc<rustls::ClientConfig>, String>, store: &mut Store, dir_name: &str) {
     if store.get_str("device_secret").is_none_or(str::is_empty) {
-        if let Err(e) = register_existing(args, tls, store, dir_name) {
-            log::warn!("instance {dir_name} is not registered and cannot be: {e}");
+        let has = |option: &Option<String>, key: &str| option.as_deref().or_else(|| store.get_str(key)).is_some_and(|v| !v.is_empty());
+        // without a code and a host there is nothing to register with: #host and #reg can still set them
+        if has(&args.code, "reg_code") && has(&args.host, "cloud_host") {
+            if let Err(e) = register_existing(args, tls, store, dir_name) {
+                log::warn!("instance {dir_name} is not registered and cannot be: {e}");
+            }
         }
     }
     let unnamed = store.get_str("device_name").is_none_or(str::is_empty);
     if store.get_str("device_id").is_none_or(str::is_empty) {
         let device_id = random_device_id();
-        log::warn!("instance {dir_name} is not registered yet: using the random device id {device_id} and the name {dir_name:?} (--register registers a new one with the cloud)");
+        log::info!("instance {dir_name} is not registered yet: using the random device id {device_id} and the name {:?} (--register registers a new one with the cloud)", store.name());
         let _ = store.set_str("device_id", &device_id);
-        let _ = store.set_str("device_name", dir_name);
+        let name = store.name();
+        let _ = store.set_str("device_name", &name);
     } else if unnamed {
-        let _ = store.set_str("device_name", dir_name);
+        let name = store.name();
+        let _ = store.set_str("device_name", &name);
     }
     if store.get_str("device_secret").is_none_or(str::is_empty) {
-        log::warn!("instance {dir_name} has no device secret: it does not connect to the cloud");
+        log::info!("instance {dir_name} is not registered: it does not connect to the cloud (#host and #reg set it up)");
     }
 }
 
@@ -460,7 +472,7 @@ fn register(args: &Args, tls: &std::sync::Arc<rustls::ClientConfig>) -> Result<S
     let pick = |option: &Option<String>, key: &str| option.clone().or_else(|| defaults.get(key).cloned()).filter(|v| !v.is_empty());
     let host = pick(&args.host, "cloud_host").ok_or("no cloud host: give --host or set cloud_host in the conf dir")?;
     let code = pick(&args.code, "reg_code").ok_or("no registration code: give --code or set reg_code in the conf dir")?;
-    let name = pick(&args.name, "device_name").unwrap_or_else(|| "nodem-client".into());
+    let name = pick(&args.name, "name").or_else(|| pick(&None, "device_name")).unwrap_or_else(store::random_name);
     let serial = new_serial();
 
     log::info!("registering at {host} as {name:?}");
@@ -474,6 +486,7 @@ fn register(args: &Args, tls: &std::sync::Arc<rustls::ClientConfig>) -> Result<S
         ("device_id", &credentials.id),
         ("device_secret", &credentials.secret),
         ("device_name", &credentials.name),
+        ("name", &name),
         ("serial", &serial),
         ("cloud_host", &host),
     ] {
@@ -483,6 +496,19 @@ fn register(args: &Args, tls: &std::sync::Arc<rustls::ClientConfig>) -> Result<S
     Ok(credentials.id)
 }
 
+/// A new instance that is not registered: a random device id (its directory), and a name of the user's
+/// choice (--name, else made up) kept in its config.
+fn create_local(args: &Args) -> Result<String, String> {
+    let id = random_device_id();
+    let mut store = Store::open(&args.conf, &id).map_err(|e| format!("{}/{id}: {e}", args.conf.display()))?;
+    let name = args.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(store::random_name);
+    for (key, value) in [("device_id", &id), ("name", &name), ("device_name", &name)] {
+        store.set_str(key, value).map_err(|e| format!("{}: {e}", store.dir().display()))?;
+    }
+    log::info!("new instance {id} named {name:?}, not registered");
+    Ok(id)
+}
+
 /// Which instance to run, registering a new one where needed.
 fn choose_instance(args: &Args, tls: &Result<std::sync::Arc<rustls::ClientConfig>, String>) -> Result<String, String> {
     let ids = store::instances(&args.conf);
@@ -490,8 +516,19 @@ fn choose_instance(args: &Args, tls: &Result<std::sync::Arc<rustls::ClientConfig
         // a directory the user made is enough; without credentials it just runs unregistered
         return if ids.contains(id) || (store::valid_id(id) && args.conf.join(id).is_dir()) { Ok(id.clone()) } else { Err(format!("no instance {id:?} in {} (there are: {})", args.conf.display(), ids.join(", "))) };
     }
-    if args.register || ids.is_empty() {
+    if args.register {
         return register(args, tls.as_ref().map_err(|e| e.clone())?);
+    }
+    if ids.is_empty() {
+        // a first start registers if there is a code and a host to do it with; it does not need to: without,
+        // or when that fails, a local instance runs unregistered (#host and #reg set it up later)
+        if let Ok(tls) = tls {
+            match register(args, tls) {
+                Ok(id) => return Ok(id),
+                Err(e) => log::info!("not registering: {e}"),
+            }
+        }
+        return create_local(args);
     }
     match ids.as_slice() {
         [id] => Ok(id.clone()),
@@ -531,8 +568,8 @@ fn run(args: Args) -> Result<(), String> {
             control.cloud = Some(started.status.clone());
             cloud = Some(started);
         }
-        (Err(e), ..) => log::error!("no cloud connection: {e}"),
-        _ => log::warn!("no cloud connection: instance is not registered"),
+        (Err(e), _, _, Some(secret)) if !secret.is_empty() => log::error!("no cloud connection: {e}"),
+        _ => log::info!("no cloud connection: instance is not registered"),
     }
 
     let port = match args.port {
@@ -568,7 +605,7 @@ fn run(args: Args) -> Result<(), String> {
     let mut nodem = control.nodem_config();
     let size = (nodem.width, nodem.height);
     // the window is titled with the name of the instance (its directory)
-    let title = control.store.dir().file_name().map_or_else(|| "nodem".to_string(), |n| n.to_string_lossy().into_owned());
+    let title = Some(control.store.name()).filter(|n| !n.is_empty()).unwrap_or_else(|| "nodem".to_string());
     let mut display = match Display::new(&title, args.scale, &output, size) {
         Ok(display) => display,
         // a stored output that is gone (another screen) must not keep the client from starting

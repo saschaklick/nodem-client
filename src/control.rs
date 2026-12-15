@@ -12,17 +12,11 @@ use nodem_rs::media::Media;
 use crate::cloud;
 use crate::config::{self, Colors, Corner, MenuDriver, NodemConfig, OutputConfig};
 use crate::store::{PKG_CAPACITY, Store};
+use crate::wifi;
 
 const REG_CODE_LEN: usize = 6;
 const DEVICE_NAME_LEN: std::ops::RangeInclusive<usize> = 3..=64;
 const PING_DEFAULT_SECS: i32 = 60;
-/// What "#stat" says of the wifi: a simulated network that is always there.
-const WIFI_STATUS: &str = "connected";
-const WIFI_SSID: &str = "Direct";
-const WIFI_IP: &str = "192.168.0.2";
-const WIFI_MASK: &str = "255.255.255.0";
-const WIFI_GATEWAY: &str = "192.168.0.1";
-const WIFI_RSSI: i32 = -50;
 const PING_INTERVAL_RANGE: std::ops::RangeInclusive<i32> = 1..=3600;
 
 #[repr(u8)]
@@ -186,6 +180,11 @@ impl ClientControl {
         std::mem::take(&mut self.display_changed)
     }
 
+    /// The wifi interface of the OS: `wifi_if` of the config, else the first one it has.
+    fn wifi_interface(&self) -> String {
+        wifi::interface(self.store.get_str("wifi_if"))
+    }
+
     fn set_str(&mut self, key: &str, value: &str) -> Ret {
         if self.store.set_str(key, value).is_ok() { Ret::Ok } else { Ret::Error }
     }
@@ -280,9 +279,8 @@ impl ClientControl {
         let ping = self.store.get_i32("ping").unwrap_or(PING_DEFAULT_SECS);
         let _ = write!(res, "dev,{ping},\r\n");
 
-        // "wifi,<status>,<ssid>,<ip>,<mask>,<gateway>,<rssi>,": there is no wifi here, the machine's network is
-        // shown as one that is always connected
-        let _ = write!(res, "wifi,{WIFI_STATUS},{WIFI_SSID},{WIFI_IP},{WIFI_MASK},{WIFI_GATEWAY},{WIFI_RSSI},\r\n");
+        // "wifi,<status>,<ssid>,<ip>,<mask>,<gateway>,<rssi>,": what the OS says of its wifi interface
+        let _ = write!(res, "wifi,{}\r\n", wifi::status(&self.wifi_interface()).stat_fields());
 
         // "cloud,<registration>,<connection>,<server address>,<name>,"
         let registered = self.store.get_str("device_id").is_some_and(|id| !id.is_empty());
@@ -329,15 +327,21 @@ impl IControl for ClientControl {
             // stops the client; not from the cloud: what runs here is not for it to end
             "quit" if self.remote => ret = Ret::Error,
             "quit" => self.quit = true,
-            // "#reg,<code>,<name>": both are validated before either is written, so a bad name
+            // "#reg,<code>[,<name>]" (a missing name is made up: Nodem-xxxxxx): both are validated before either is written, so a bad name
             // can not be left behind next to an accepted code. They are what the next start with
             // --register registers with: an instance keeps the id it was registered as.
             "reg" => {
                 let (code, name) = args.split_once(',').unwrap_or((args, ""));
                 let (code, name) = (code.trim(), name.trim());
+                // no name: the one of the config, else a made-up one that is kept there
+                let name = match name {
+                    "" => self.store.get_str("name").filter(|n| !n.is_empty()).map_or_else(crate::store::random_name, str::to_string),
+                    name => name.to_string(),
+                };
+                let name = name.as_str();
                 if code.len() != REG_CODE_LEN || !DEVICE_NAME_LEN.contains(&name.len()) {
                     ret = Ret::MalformedValue;
-                } else if self.set_str("reg_code", code) != Ret::Ok || self.set_str("device_name", name) != Ret::Ok {
+                } else if self.set_str("reg_code", code) != Ret::Ok || self.set_str("name", name) != Ret::Ok || self.set_str("device_name", name) != Ret::Ok {
                     ret = Ret::Error;
                 }
             }
@@ -368,6 +372,24 @@ impl IControl for ClientControl {
             },
             "nvs" => {
                 let _ = res.write_str(&self.store.list());
+                // the wifi is the OS's: what it has set is read back, the passphrase only for a local caller
+                let (ssid, pass) = wifi::configured(&self.wifi_interface());
+                let _ = write!(res, "wifi_ssid={}\r\n", ssid.unwrap_or_default());
+                let _ = write!(res, "wifi_pass={}\r\n", if self.remote { String::new() } else { pass.unwrap_or_default() });
+            }
+            // "#wifi,<ssid>,<password>": handed to the OS, nothing is kept here. Not from the cloud: a wrong
+            // network would cut the connection it came over.
+            "wifi" if self.remote => ret = Ret::Error,
+            "wifi" => {
+                let (ssid, pass) = args.split_once(',').unwrap_or((args, ""));
+                match wifi::set(&self.wifi_interface(), ssid, pass) {
+                    Ok(()) => {}
+                    Err(e) if e.starts_with("malformed") => ret = Ret::MalformedValue,
+                    Err(e) => {
+                        log::warn!("#wifi: {e}");
+                        ret = Ret::Error;
+                    }
+                }
             }
             "stat" => self.stat(res),
             // "#output,window:<screen>[:<width>:<height>[:<x>:<y>]]" or "#output,screen:<screen>":

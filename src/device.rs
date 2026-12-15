@@ -111,7 +111,7 @@ impl Device {
     /// Runs program `program`; whether there was one.
     #[cfg(feature = "vm")]
     fn start_program(&mut self, program: u8, control: &mut ClientControl) -> bool {
-        if self.env.surface.media.get_program(program).data.len() == 0 {
+        if self.env.surface.media.get_program(nodem_rs::media::Identifier::Index(program)).data.len() == 0 {
             log::warn!("program {program} could not be started: no such program in the loaded packages");
             return false;
         }
@@ -172,11 +172,11 @@ impl Device {
         #[cfg(any(feature = "dom", feature = "vm"))]
         let media = &self.env.surface.media;
         #[cfg(feature = "dom")]
-        let pages = (0..=u8::MAX).map(|id| media.get_page(id)).enumerate().filter(|(_, p)| !p.content.is_empty()).map(|(id, p)| (id as u8, p.id.to_string())).collect();
+        let pages = (0..=u8::MAX).map(|id| media.get_page(nodem_rs::media::Identifier::Index(id))).enumerate().filter(|(_, p)| !p.content.is_empty()).map(|(id, p)| (id as u8, p.id.to_string())).collect();
         #[cfg(not(feature = "dom"))]
         let pages = Vec::new();
         #[cfg(feature = "vm")]
-        let programs = (0..=u8::MAX).map(|id| media.get_program(id)).enumerate().filter(|(_, p)| !p.data.is_empty()).map(|(id, p)| (id as u8, p.id.to_string())).collect();
+        let programs = (0..=u8::MAX).map(|id| media.get_program(nodem_rs::media::Identifier::Index(id))).enumerate().filter(|(_, p)| !p.data.is_empty()).map(|(id, p)| (id as u8, p.id.to_string())).collect();
         #[cfg(not(feature = "vm"))]
         let programs = Vec::new();
 

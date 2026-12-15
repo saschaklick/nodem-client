@@ -39,6 +39,15 @@ pub struct Store {
     defaults: Map,
 }
 
+/// A name for a device that was given none: "Nodem-" and six random lower-case hex digits.
+pub fn random_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    hasher.write_u32(std::process::id());
+    format!("Nodem-{:06x}", hasher.finish() & 0xff_ffff)
+}
+
 /// Instance ids are directory names: nothing that could leave the conf dir.
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -115,6 +124,11 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The name of the instance: the `name` entry of its config, else the name of its directory.
+    pub fn name(&self) -> String {
+        self.get_str("name").filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| self.dir.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))
     }
 
     /// The conf dir the instance is in.

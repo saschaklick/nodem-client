@@ -159,6 +159,11 @@ impl ClientControl {
         std::mem::take(&mut self.restart)
     }
 
+    /// Commands are read line by line (not the data of an upload).
+    pub fn in_line_mode(&self) -> bool {
+        self.loader_mode == ControlMode::LineMode
+    }
+
     /// "#quit": set until taken, and only taken after the reply has been sent.
     pub fn take_quit(&mut self) -> bool {
         std::mem::take(&mut self.quit)

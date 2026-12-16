@@ -31,7 +31,25 @@ impl Input {
         if self.buf.is_empty() {
             return reply;
         }
-        let consumed = device.process_command(&self.buf, &mut reply, control);
+        // an empty line (the "\n" of a "\r\n", a blank line) is no command: nodem would answer
+        // it with an error of its own
+        loop {
+            let line_end = if control.in_line_mode() { self.buf.iter().position(|&b| b == b'\n').map(|i| i + 1) } else { None };
+            let Some(end) = line_end else { break };
+            if self.buf[..end].iter().all(|b| b.is_ascii_whitespace()) {
+                self.buf.drain(..end);
+                continue;
+            }
+            // "\r\n" is one terminator: the device would take the "\n" as a line of its own
+            let mut line = self.buf[..end].to_vec();
+            while matches!(line.last(), Some(b'\n' | b'\r')) {
+                line.pop();
+            }
+            line.push(b'\n');
+            device.process_command(&line, &mut reply, control);
+            self.buf.drain(..end);
+        }
+        let consumed = if self.buf.is_empty() { 0 } else { device.process_command(&self.buf, &mut reply, control) };
         self.buf.drain(..consumed);
         if consumed == 0 && self.buf.len() >= INPUT_MAX {
             log::warn!("input without a line terminator, dropping {} bytes", self.buf.len());

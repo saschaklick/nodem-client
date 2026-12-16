@@ -1,8 +1,8 @@
 // Everything below but the window itself is only used by the sdl2 window (and the tests).
 #![cfg_attr(not(feature = "sdl2"), allow(dead_code))]
 
-//! The output: a window or full screen on one of the screens ("#output") that works like the OLED
-//! of the firmware: it shows the part of the nodem framebuffer that the "output" entry of
+//! The output: a window or full screen on one of the screens ("#sdl2") that works like the OLED
+//! of the firmware: it shows the part of the nodem framebuffer that the "sdl2" entry of
 //! "#nodem" maps onto it, and an animated dotted border if there is no such entry.
 //!
 //! Without the "sdl2" feature this is a stub that never opens a window.
@@ -917,7 +917,7 @@ mod window {
             true
         }
 
-        /// `mapping`: the "output" entry of "#nodem"; `phase` animates the border.
+        /// `mapping`: the "sdl2" entry of "#nodem"; `phase` animates the border.
         pub fn present(&mut self, fb: &[u8], fb_w: u16, fb_h: u16, mapping: Option<Mapping>, phase: u32) {
             let panel = panel_size(&self.output, mapping, fb_w, fb_h);
             let fps_text = self.overlay.map(|_| match self.fps {

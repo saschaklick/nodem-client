@@ -10,7 +10,7 @@ use nodem_rs::control::{Control, ControlMode, IControl, IControlLoader, LoaderRe
 use nodem_rs::media::Media;
 
 use crate::cloud;
-use crate::config::{self, Colors, Corner, MenuDriver, NodemConfig, OutputConfig};
+use crate::config::{self, Colors, Corner, FbConfig, MenuDriver, NodemConfig, OutputConfig};
 use crate::store::{PKG_CAPACITY, Store};
 use crate::{eth, wifi};
 
@@ -53,6 +53,8 @@ pub struct ClientControl {
     control_socket: Option<bool>,
     /// What the control interfaces are now, for the menu; kept up to date by the main loop.
     pub control_state: ControlState,
+    /// Frames per second the client runs at (over the last half second or so); set by the main loop.
+    pub fps: f32,
     /// There is a `peripherals.json`; set by the device when it boots.
     #[cfg(feature = "peripherals")]
     pub has_peripherals: bool,
@@ -79,6 +81,7 @@ impl ClientControl {
             control_tcp: None,
             control_socket: None,
             control_state: ControlState::default(),
+            fps: 0.0,
             #[cfg(feature = "peripherals")]
             has_peripherals: false,
             #[cfg(feature = "peripherals")]
@@ -98,9 +101,29 @@ impl ClientControl {
         if !nodem_ok {
             let _ = self.store.set_str(config::NODEM_KEY, &NodemConfig::default_string());
         }
-        let output_ok = self.store.get_str(config::OUTPUT_KEY).is_some_and(|v| OutputConfig::parse(v).is_some());
+        // "output" is the old name of "sdl2", in the entry and in the "#nodem" line
+        if self.store.get_str(config::SDL2_KEY).is_none() {
+            if let Some(old) = self.store.get_str("output").map(str::to_string) {
+                let _ = self.store.set_str(config::SDL2_KEY, &old);
+            }
+        }
+        let _ = self.store.remove("output");
+        if let Some(line) = self.store.get_str(config::NODEM_KEY).map(str::to_string) {
+            if let Some(parsed) = NodemConfig::parse(&line).filter(|p| p.format() != line) {
+                let _ = self.store.set_str(config::NODEM_KEY, &parsed.format());
+            }
+        }
+        // a framebuffer used to be an output of its own ("fb:<n>", "vfb:..."): it is the "fb" entry now, with no window
+        if let Some(old) = self.store.get_str(config::SDL2_KEY).map(str::to_string) {
+            let fb = old.strip_prefix("fb:").or_else(|| old.starts_with("vfb:").then_some(old.as_str())).and_then(FbConfig::parse);
+            if let Some(fb) = fb {
+                let _ = self.store.set_str(config::FB_KEY, &fb.format());
+                let _ = self.store.set_str(config::SDL2_KEY, "off");
+            }
+        }
+        let output_ok = self.store.get_str(config::SDL2_KEY).is_some_and(|v| OutputConfig::parse(v).is_some());
         if !output_ok {
-            let _ = self.store.set_str(config::OUTPUT_KEY, config::OUTPUT_DEFAULT);
+            let _ = self.store.set_str(config::SDL2_KEY, config::OUTPUT_DEFAULT);
         }
         let menu_ok = self.store.get_str(config::MENU_KEY).is_some_and(|v| MenuDriver::parse(v).is_some());
         if !menu_ok {
@@ -127,10 +150,15 @@ impl ClientControl {
 
     pub fn output_config(&self) -> OutputConfig {
         self.store
-            .get_str(config::OUTPUT_KEY)
+            .get_str(config::SDL2_KEY)
             .and_then(OutputConfig::parse)
             .or_else(|| OutputConfig::parse(config::OUTPUT_DEFAULT))
             .expect("the default output is valid")
+    }
+
+    /// The framebuffer to write to, if there is one ("fb").
+    pub fn fb_config(&self) -> Option<FbConfig> {
+        self.store.get_str(config::FB_KEY).and_then(FbConfig::parse)
     }
 
     /// The color of the window outside of what the surface is drawn on.
@@ -175,7 +203,7 @@ impl ClientControl {
 
     /// Keeps the output as it is now (a frame was moved): the display already shows it.
     pub fn store_output(&mut self, output: &OutputConfig) {
-        let _ = self.store.set_str(config::OUTPUT_KEY, &output.format());
+        let _ = self.store.set_str(config::SDL2_KEY, &output.format());
     }
 
     /// "#reset": set until taken, and only taken after the reply has been sent.
@@ -214,7 +242,7 @@ impl ClientControl {
         std::mem::take(&mut self.pkg_ready)
     }
 
-    /// "#nodem" or "#output" changed.
+    /// "#nodem", "#sdl2" or "#fb" changed.
     pub fn take_display_changed(&mut self) -> bool {
         std::mem::take(&mut self.display_changed)
     }
@@ -335,9 +363,12 @@ impl ClientControl {
             self.store.get_str("device_name").unwrap_or(""),
         );
 
-        // "output:<on>,<width>x<height>": whether the framebuffer is mapped to an output, and its size
+        // "sdl2:<on>,<width>x<height>,<fps>": whether the framebuffer is mapped to the window, its
+        // size, and the frames per second it runs at (0 until measured); "fb:<on>,<framebuffer>":
+        // whether it is mapped to the framebuffer, and which one (empty for none)
         let nodem = self.nodem_config();
-        let _ = write!(res, "output:{},{}x{}\r\n", nodem.output.is_some() as u8, nodem.width, nodem.height);
+        let _ = write!(res, "sdl2:{},{}x{},{:.1}\r\n", nodem.sdl2.is_some() as u8, nodem.width, nodem.height, self.fps);
+        let _ = write!(res, "fb:{},{}\r\n", nodem.fb.is_some() as u8, self.fb_config().map(|fb| fb.format()).unwrap_or_default());
     }
 }
 
@@ -450,23 +481,38 @@ impl IControl for ClientControl {
                 }
             }
             "stat" => self.stat(res),
-            // "#output,window:<screen>[:<width>:<height>[:<x>:<y>]]" or "#output,screen:<screen>":
-            // where the framebuffer is shown, a bare "#output" is the default.
-            "output" => {
+            // "#sdl2,window:<screen>[:<width>:<height>[:<x>:<y>]]" or "#sdl2,screen:<screen>":
+            // where the framebuffer is shown in a window, a bare "#sdl2" is the default.
+            "sdl2" => {
                 // size and place the value leaves out stay as they are, for when the output is a
-                // window or frame again; a bare "#output" starts over
+                // window or frame again; a bare "#sdl2" starts over
                 let parsed = match args.trim() {
                     "" => OutputConfig::parse(config::OUTPUT_DEFAULT),
                     value => OutputConfig::parse_over(value, &self.output_config()),
                 };
                 match parsed {
                     Some(parsed) => {
-                        ret = self.set_str(config::OUTPUT_KEY, &parsed.format());
+                        ret = self.set_str(config::SDL2_KEY, &parsed.format());
                         self.display_changed |= ret == Ret::Ok;
                     }
                     None => ret = Ret::MalformedValue,
                 }
             }
+            // "#fb,<n>" or "#fb,vfb:<width>x<height>:<format>": the framebuffer device /dev/fb<n> (or one in
+            // memory) that the image is written to as well; a bare "#fb" or "#fb,off" is none.
+            "fb" => match args.trim() {
+                "" | "off" => {
+                    ret = self.set_str(config::FB_KEY, "");
+                    self.display_changed |= ret == Ret::Ok;
+                }
+                value => match FbConfig::parse(value) {
+                    Some(fb) => {
+                        ret = self.set_str(config::FB_KEY, &fb.format());
+                        self.display_changed |= ret == Ret::Ok;
+                    }
+                    None => ret = Ret::MalformedValue,
+                },
+            },
             // "#overlay,top-left|top-right|bottom-left|bottom-right|off": the corner of the window
             // the frame rate is shown in; a bare "#overlay" is off.
             "overlay" => match Corner::parse_setting(args) {
@@ -531,7 +577,7 @@ impl IControl for ClientControl {
                 None => ret = Ret::MalformedValue,
             },
             "cfg" => {
-                for key in [config::OUTPUT_KEY, config::MENU_KEY, config::OVERLAY_KEY, config::HUB75_KEY, config::NODEM_KEY] {
+                for key in [config::SDL2_KEY, config::FB_KEY, config::MENU_KEY, config::OVERLAY_KEY, config::HUB75_KEY, config::NODEM_KEY] {
                     let _ = write!(res, "{key}={}\r\n", self.store.get_str(key).unwrap_or(""));
                 }
             }

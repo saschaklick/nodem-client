@@ -1,10 +1,10 @@
-//! Parsing and formatting of the "#nodem", "#output" and "#hub75" values. "#nodem" and
-//! "#hub75" have the syntax of nodem-nrf9151's nodem_config.c; "#output" is the desktop's own.
+//! Parsing and formatting of the "#nodem", "#sdl2" and "#hub75" values. "#nodem" and
+//! "#hub75" have the syntax of nodem-nrf9151's nodem_config.c; "#sdl2" is the desktop's own.
 
 use nodem_rs::{Color, SCREEN_SIZE};
 
 pub const NODEM_KEY: &str = "nodem";
-pub const OUTPUT_KEY: &str = "output";
+pub const SDL2_KEY: &str = "sdl2";
 /// Where the window of the peripherals is, `<screen>:<x>:<y>` (x and y from the corner of the screen).
 #[cfg(feature = "peripherals")]
 pub const PERIPHERALS_POSITION_KEY: &str = "peripherals_position";
@@ -54,18 +54,21 @@ pub struct Mapping {
 }
 
 /// "<width>:<height>:<bits_per_pixel>[,<driver>:<x>:<y>:<scale_x>:<scale_y>...]"; the drivers are
-/// "output" (the window) and "hub75". One that is not mapped shows nothing of the framebuffer.
+/// "sdl2" (the window), "fb" (the framebuffer) and "hub75". One that is not mapped shows the animated dotted
+/// border instead of the framebuffer ("output" is the old name of "sdl2" and still read).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NodemConfig {
     pub width: u16,
     pub height: u16,
-    pub output: Option<Mapping>,
+    pub sdl2: Option<Mapping>,
+    pub fb: Option<Mapping>,
     pub hub75: Option<Mapping>,
 }
 
 impl Default for NodemConfig {
     fn default() -> Self {
-        Self { width: 128, height: 64, output: Some(Mapping { x: 0, y: 0, scale_x: 1, scale_y: 1 }), hub75: None }
+        let whole = Some(Mapping { x: 0, y: 0, scale_x: 1, scale_y: 1 });
+        Self { width: 128, height: 64, sdl2: whole, fb: whole, hub75: None }
     }
 }
 
@@ -96,7 +99,8 @@ fn parse_device(entry: &str, config: &mut NodemConfig) -> Option<()> {
         return None;
     }
     let slot = match driver.trim() {
-        "output" => &mut config.output,
+        "sdl2" | "output" => &mut config.sdl2,
+        "fb" => &mut config.fb,
         "hub75" => &mut config.hub75,
         _ => return None,
     };
@@ -123,7 +127,7 @@ impl NodemConfig {
         if geometry.is_some() || width * height > MAX_PIXELS {
             return None;
         }
-        let mut config = Self { width: width as u16, height: height as u16, output: None, hub75: None };
+        let mut config = Self { width: width as u16, height: height as u16, sdl2: None, fb: None, hub75: None };
         for entry in entries {
             let entry = entry.trim();
             if !entry.is_empty() {
@@ -139,7 +143,7 @@ impl NodemConfig {
 
     pub fn format(&self) -> String {
         let mut out = format!("{}:{}:{}", self.width, self.height, Color::BITS_PER_PIXEL);
-        for (driver, mapping) in [("output", &self.output), ("hub75", &self.hub75)] {
+        for (driver, mapping) in [("sdl2", &self.sdl2), ("fb", &self.fb), ("hub75", &self.hub75)] {
             if let Some(m) = mapping {
                 out += &format!(",{driver}:{}:{}:{}:{}", m.x, m.y, m.scale_x, m.scale_y);
             }
@@ -178,7 +182,7 @@ impl Screen {
     }
 }
 
-/// Where the framebuffer is shown, "#output":
+/// Where the framebuffer is shown in a window, "#sdl2":
 /// - `window:<screen>[:<width>:<height>[:<x>:<y>]]`: a window on the screen, <width> x <height>
 ///   pixels (0 or none: the size of the mapped framebuffer, times the scale) at <x>, <y> on the
 ///   screen (none: centered).
@@ -187,24 +191,71 @@ impl Screen {
 /// - `screen:<screen>[:<width>:<height>[:<x>:<y>]]`: full screen on the screen, the image scaled
 ///   to fit. The size and place are not used, but kept for when it is a window or frame again.
 ///
-/// - `vfb:<width>x<height>:<format>`: no device: a framebuffer in memory with the size and pixel format given
-///   (`rgb565`, `bgr565`, `rgb888`, `bgr888`, `xrgb8888`, `xbgr8888`, as the kernel names them by where red is),
-///   shown in a window of its own as the bytes of that format. It is the output to see what a device of that
-///   kind would be given, and to test it.
-/// - `fb:<n>`: the framebuffer device `/dev/fb<n>`, such as the one the kernel makes of a small SPI panel (ILI9486,
-///   ILI9488, ...): the image is written to it at the size and pixel format the device says. There is no window, so
-///   no menu and no mouse. <n> is the number of the device, not of a screen of the window kinds.
+/// - `off`: no window at all (the client runs with a framebuffer, see "fb", or without a screen).
 ///
-/// What it shows of the framebuffer is up to the "output" entry of "#nodem", as with the OLED
+/// What it shows of the framebuffer is up to the "sdl2" entry of "#nodem", as with the OLED
 /// of the firmware; without one, an animated dotted border.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum OutputConfig {
     Window { screen: Screen, width: u16, height: u16, pos: Option<(i32, i32)>, frame: bool },
     Screen { screen: Screen, width: u16, height: u16, pos: Option<(i32, i32)> },
-    /// A framebuffer device; its `screen` is the number of `/dev/fb<n>` (`Screen::Index`). With a `virt` it is
-    /// a framebuffer in memory instead (the screen is 0 then).
-    Fb { screen: Screen, virt: Option<VirtualFb> },
+    /// No window.
+    Off,
 }
+
+/// The framebuffer the client writes to besides (or instead of) the window, "fb" / "#fb":
+/// - `<n>`: the framebuffer device `/dev/fb<n>`, such as the one the kernel makes of a small SPI panel (ILI9486,
+///   ILI9488, ...): the image is written to it at the size and pixel format the device says.
+/// - `vfb:<width>x<height>:<format>`: no device: a framebuffer in memory with the size and pixel format given
+///   (`rgb565`, `bgr565`, `rgb888`, `bgr888`, `xrgb8888`, `xbgr8888`, as the kernel names them by where red is),
+///   shown in a window of its own as the bytes of that format. It is to see what a device of that kind would be
+///   given, and to test it.
+///
+/// Like the window it shows what the "fb" entry of "#nodem" maps onto it; without one, an animated dotted border.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FbConfig {
+    Device(u32),
+    Virtual(VirtualFb),
+}
+
+impl FbConfig {
+    /// `None`: malformed.
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if let Some(rest) = s.strip_prefix("vfb:") {
+            let (size, format) = rest.split_once(':')?;
+            let (width, height) = size.split_once('x')?;
+            let virt = VirtualFb { width: width.trim().parse().ok().filter(|w| *w > 0)?, height: height.trim().parse().ok().filter(|h| *h > 0)?, kind: PixelKind::parse(format)? };
+            return Some(Self::Virtual(virt));
+        }
+        s.parse::<u32>().ok().map(Self::Device)
+    }
+
+    pub fn format(&self) -> String {
+        match self {
+            Self::Device(n) => n.to_string(),
+            Self::Virtual(v) => format!("vfb:{}x{}:{}", v.width, v.height, v.kind.name()),
+        }
+    }
+
+    /// The framebuffer in memory, if that is it.
+    pub fn virtual_fb(&self) -> Option<VirtualFb> {
+        match self {
+            Self::Virtual(v) => Some(*v),
+            Self::Device(_) => None,
+        }
+    }
+
+    /// The device file: `/dev/fb<n>`.
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        match self {
+            Self::Device(n) => Some(format!("/dev/fb{n}").into()),
+            Self::Virtual(_) => None,
+        }
+    }
+}
+
+pub const FB_KEY: &str = "fb";
 
 /// The pixel formats of a framebuffer, named as the kernel's by where the colors are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -244,7 +295,7 @@ pub struct VirtualFb {
     pub kind: PixelKind,
 }
 
-/// What a value of "#output" says besides the kind and the screen.
+/// What a value of "#sdl2" says besides the kind and the screen.
 struct Given {
     size: bool,
     pos: bool,
@@ -261,25 +312,9 @@ impl OutputConfig {
         matches!(self, Self::Screen { .. })
     }
 
-    /// Whether it is a framebuffer device.
-    pub fn is_fb(&self) -> bool {
-        matches!(self, Self::Fb { .. })
-    }
-
-    /// The framebuffer in memory, if that is the output.
-    pub fn virtual_fb(&self) -> Option<VirtualFb> {
-        match self {
-            Self::Fb { virt, .. } => *virt,
-            _ => None,
-        }
-    }
-
-    /// The device file of a framebuffer output: `/dev/fb<n>`.
-    pub fn fb_path(&self) -> Option<std::path::PathBuf> {
-        match self {
-            Self::Fb { screen, virt: None } => Some(format!("/dev/fb{screen}").into()),
-            _ => None,
-        }
+    /// There is no window.
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
     }
 
     pub fn is_frame(&self) -> bool {
@@ -287,8 +322,10 @@ impl OutputConfig {
     }
 
     pub fn screen(&self) -> &Screen {
+        static FIRST: Screen = Screen::Index(0);
         match self {
-            Self::Window { screen, .. } | Self::Screen { screen, .. } | Self::Fb { screen, .. } => screen,
+            Self::Window { screen, .. } | Self::Screen { screen, .. } => screen,
+            Self::Off => &FIRST,
         }
     }
 
@@ -297,14 +334,14 @@ impl OutputConfig {
     pub fn size(&self) -> (u16, u16) {
         match self {
             Self::Window { width, height, .. } | Self::Screen { width, height, .. } => (*width, *height),
-            Self::Fb { .. } => (0, 0),
+            Self::Off => (0, 0),
         }
     }
 
     pub fn pos(&self) -> Option<(i32, i32)> {
         match self {
             Self::Window { pos, .. } | Self::Screen { pos, .. } => *pos,
-            Self::Fb { .. } => None,
+            Self::Off => None,
         }
     }
 
@@ -315,8 +352,8 @@ impl OutputConfig {
                 *s = screen;
                 *p = Some(pos);
             }
-            // a framebuffer device has no place to be moved to
-            Self::Fb { .. } => {}
+            // no window has no place to be moved to
+            Self::Off => {}
         }
     }
 
@@ -343,25 +380,17 @@ impl OutputConfig {
             Self::Window { width: w, height: h, pos: p, .. } | Self::Screen { width: w, height: h, pos: p, .. } => {
                 (*w, *h, *p) = (width, height, pos);
             }
-            Self::Fb { .. } => {}
+            Self::Off => {}
         }
         Some(config)
     }
 
     fn parse_given(s: &str) -> Option<(Self, Given)> {
         let s = s.trim();
+        if s == "off" {
+            return Some((Self::Off, Given { size: false, pos: false }));
+        }
         let (kind, rest) = s.split_once(':')?;
-        if kind.trim() == "vfb" {
-            let (size, format) = rest.split_once(':')?;
-            let (width, height) = size.split_once('x')?;
-            let virt = VirtualFb { width: width.trim().parse().ok().filter(|w| *w > 0)?, height: height.trim().parse().ok().filter(|h| *h > 0)?, kind: PixelKind::parse(format)? };
-            return Some((Self::Fb { screen: Screen::Index(0), virt: Some(virt) }, Given { size: false, pos: false }));
-        }
-        if kind.trim() == "fb" {
-            // the rest is the number of the device, which has no size or place
-            let number = rest.trim().parse::<u32>().ok()?;
-            return Some((Self::Fb { screen: Screen::Index(number), virt: None }, Given { size: false, pos: false }));
-        }
         if !matches!(kind.trim(), "window" | "frame" | "screen") {
             return None;
         }
@@ -393,16 +422,13 @@ impl OutputConfig {
     }
 
     pub fn format(&self) -> String {
-        if let Self::Fb { screen, virt } = self {
-            return match virt {
-                Some(v) => format!("vfb:{}x{}:{}", v.width, v.height, v.kind.name()),
-                None => format!("fb:{screen}"),
-            };
+        if self.is_off() {
+            return "off".to_string();
         }
         let kind = match self {
             Self::Window { frame: true, .. } => "frame",
             Self::Window { .. } => "window",
-            Self::Screen { .. } | Self::Fb { .. } => "screen",
+            Self::Screen { .. } | Self::Off => "screen",
         };
         let (width, height) = self.size();
         let screen = self.screen();
@@ -599,38 +625,47 @@ mod tests {
     }
 
     #[test]
-    fn a_framebuffer_output_has_a_path_instead_of_a_screen() {
-        let fb = OutputConfig::parse("fb:1").unwrap();
-        assert!(fb.is_fb());
-        assert_eq!(fb.fb_path(), Some("/dev/fb1".into()));
-        assert_eq!(fb.format(), "fb:1");
-        assert!(OutputConfig::parse("fb:").is_none());
-        assert!(OutputConfig::parse("fb:/dev/fb1").is_none());
-        assert!(OutputConfig::parse("fb:1:2").is_none());
-        assert!(OutputConfig::parse("window:0").unwrap().fb_path().is_none());
-        // from a window to a device and back, what the window kept is still there
-        let window = OutputConfig::parse("window:0:300:200:10:10").unwrap();
-        assert_eq!(OutputConfig::parse_over("fb:1", &window), Some(fb_of(1)));
-        assert_eq!(OutputConfig::parse_over("window:1", &window).unwrap().size(), (300, 200));
-    }
-
-    #[test]
-    fn a_virtual_framebuffer_has_a_size_and_a_format() {
-        let v = OutputConfig::parse("vfb:320x480:rgb565").unwrap();
-        assert!(v.is_fb());
-        assert_eq!(v.fb_path(), None);
+    fn a_framebuffer_is_a_device_number_or_a_virtual_one() {
+        let fb = FbConfig::parse("1").unwrap();
+        assert_eq!(fb.path(), Some("/dev/fb1".into()));
+        assert_eq!(fb.format(), "1");
+        for bad in ["", "fb:1", "/dev/fb1", "1:2", "-1", "off"] {
+            assert!(FbConfig::parse(bad).is_none(), "{bad}");
+        }
+        let v = FbConfig::parse("vfb:320x480:rgb565").unwrap();
+        assert_eq!(v.path(), None);
         assert_eq!(v.virtual_fb(), Some(VirtualFb { width: 320, height: 480, kind: PixelKind::Rgb565 }));
         assert_eq!(v.format(), "vfb:320x480:rgb565");
         for (kind, name) in PixelKind::ALL {
-            assert_eq!(OutputConfig::parse(&format!("vfb:8x8:{name}")).unwrap().virtual_fb().unwrap().kind, kind);
+            assert_eq!(FbConfig::parse(&format!("vfb:8x8:{name}")).unwrap().virtual_fb().unwrap().kind, kind);
         }
         for bad in ["vfb:", "vfb:320x480", "vfb:0x480:rgb565", "vfb:320x480:rgb555", "vfb:320:rgb565"] {
-            assert!(OutputConfig::parse(bad).is_none(), "{bad}");
+            assert!(FbConfig::parse(bad).is_none(), "{bad}");
         }
     }
 
-    fn fb_of(number: u32) -> OutputConfig {
-        OutputConfig::Fb { screen: Screen::Index(number), virt: None }
+    #[test]
+    fn the_nodem_line_maps_the_window_and_the_framebuffer_separately() {
+        let both = NodemConfig::parse("128:64:24,sdl2:0:0:2:2,fb:1:2:1:1").unwrap();
+        assert_eq!(both.sdl2, Some(Mapping { x: 0, y: 0, scale_x: 2, scale_y: 2 }));
+        assert_eq!(both.fb, Some(Mapping { x: 1, y: 2, scale_x: 1, scale_y: 1 }));
+        assert_eq!(both.format(), "128:64:24,sdl2:0:0:2:2,fb:1:2:1:1");
+        // "output" is the old name of "sdl2"
+        let old = NodemConfig::parse("256:256:24,output:0:0:2:2").unwrap();
+        assert_eq!((old.sdl2.is_some(), old.fb), (true, None));
+        assert_eq!(old.format(), "256:256:24,sdl2:0:0:2:2");
+        assert!(NodemConfig::parse("128:64:24,sdl2:0:0:1:1,output:0:0:1:1").is_none(), "one window at most");
+    }
+
+    #[test]
+    fn the_window_can_be_off_and_keeps_its_size_for_later() {
+        let off = OutputConfig::parse("off").unwrap();
+        assert!(off.is_off());
+        assert_eq!(off.format(), "off");
+        let window = OutputConfig::parse("window:0:300:200:10:10").unwrap();
+        assert_eq!(OutputConfig::parse_over("off", &window), Some(OutputConfig::Off));
+        assert_eq!(OutputConfig::parse_over("window:1", &window).unwrap().size(), (300, 200));
+        assert!(OutputConfig::parse("fb:1").is_none(), "a framebuffer is not an output of the window");
     }
 
     #[test]

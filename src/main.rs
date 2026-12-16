@@ -94,7 +94,7 @@ OPTIONS:
   -h, --help            show this help
 
 Commands (one per line, answered with \"#<code>\" - 0 is ok): the commands of nodem-rs itself
-(page=, xml=, vm.*, info, pkg, ...) and #reset, #reg, #host, #wifi, #ping, #status, #nvs, #stat, #output,
+(page=, xml=, vm.*, info, pkg, ...) and #reset, #reg, #host, #wifi, #ping, #status, #nvs, #stat, #sdl2, #fb,
 #hub75, #nodem and #cfg as on the nodem-nrf9151. The cloud sends them over its websocket too.
 ";
 
@@ -596,8 +596,8 @@ fn open_display(title: &str, args: &Args, output: &mut config::OutputConfig, siz
     Ok(display)
 }
 
-/// Opens the framebuffer device the output names, with the colors the client keeps for it.
-fn open_fb(output: &config::OutputConfig, control: &ClientControl) -> Result<fbdev::FbOutput, String> {
+/// Opens the framebuffer the "fb" entry names, with the colors the client keeps for it.
+fn open_fb(output: &config::FbConfig, control: &ClientControl) -> Result<fbdev::FbOutput, String> {
     let mut fb = fbdev::FbOutput::open(output)?;
     fb.set_background_color(control.background_color());
     fb.set_colors(control.colors_config());
@@ -682,6 +682,8 @@ fn run(args: Args) -> Result<(), String> {
     let mut shown_state = control::ControlState::default();
     let mut console = args.interactive.then(transport::Console::start);
 
+    // the framebuffer is the "fb" entry, and is there besides the window (or when the output is off)
+    let mut fb_config = control.fb_config();
     let mut output = match args.screen {
         Some(screen) => config::OutputConfig::fullscreen(config::Screen::Index(screen)),
         None => control.output_config(),
@@ -694,41 +696,73 @@ fn run(args: Args) -> Result<(), String> {
     // no screen is not an error: the client runs (control interface, cloud, programs) and looks again
     // every SCREEN_RETRY, using the resolution the screen reports once there is one
     let mut display: Option<Display> = None;
-    // the output "fb:<n>" is a framebuffer device instead of a window: there is one or the other
+    // the framebuffer of the "fb" entry: it works with or without the window
     let mut fb: Option<fbdev::FbOutput> = None;
     let mut next_screen_try = Instant::now();
     let mut screen_missing_logged = false;
+    let mut fb_missing_logged = false;
 
     let mut restart = false;
     let mut quit = false;
     let mut next_frame = Instant::now();
     let mut frames = 0u32;
+    // the frame rate for "#stat": frames since `fps_since`
+    let mut fps_frames = 0u32;
+    let mut fps_since = Instant::now();
     let mut next_ui = Instant::now();
     loop {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             log::info!("stopping");
             return Ok(());
         }
-        if display.is_none() && fb.is_none() && Instant::now() >= next_screen_try {
-            let attempt = if output.is_fb() {
-                open_fb(&output, &control).map(|opened| fb = Some(opened))
-            } else {
-                open_display(&title, &args, &mut output, (nodem.width, nodem.height), &mut device, &mut control).map(|opened| display = Some(opened))
-            };
-            match attempt {
-                Ok(()) => {
-                    log::info!("screen available: output {}", output.format());
-                    next_frame = Instant::now();
+        let want_display = !output.is_off() && display.is_none();
+        let want_fb = fb_config.is_some() && fb.is_none();
+        if (want_display || want_fb) && Instant::now() >= next_screen_try {
+            let mut failed = false;
+            if want_display {
+                // the events of SDL are one window's: the output's window takes them from a framebuffer window
+                if fb.as_ref().is_some_and(|f| f.is_virtual()) {
+                    fb = None;
                 }
-                Err(e) => {
-                    if !screen_missing_logged {
-                        log::warn!("no screen ({e}); running without, looking again every {} s", SCREEN_RETRY.as_secs());
-                        screen_missing_logged = true;
-                    } else {
-                        log::debug!("still no screen: {e}");
+                match open_display(&title, &args, &mut output, (nodem.width, nodem.height), &mut device, &mut control) {
+                    Ok(opened) => {
+                        display = Some(opened);
+                        screen_missing_logged = false;
+                        log::info!("screen available: output {}", output.format());
+                        next_frame = Instant::now();
                     }
-                    next_screen_try = Instant::now() + SCREEN_RETRY;
+                    Err(e) => {
+                        failed = true;
+                        if !screen_missing_logged {
+                            log::warn!("no screen ({e}); running without, looking again every {} s", SCREEN_RETRY.as_secs());
+                            screen_missing_logged = true;
+                        } else {
+                            log::debug!("still no screen: {e}");
+                        }
+                    }
                 }
+            }
+            if let (true, Some(config)) = (want_fb, &fb_config) {
+                match open_fb(config, &control) {
+                    Ok(opened) => {
+                        fb = Some(opened);
+                        fb_missing_logged = false;
+                        log::info!("framebuffer available: fb {}", config.format());
+                        next_frame = Instant::now();
+                    }
+                    Err(e) => {
+                        failed = true;
+                        if !fb_missing_logged {
+                            log::warn!("no framebuffer ({e}); running without, looking again every {} s", SCREEN_RETRY.as_secs());
+                            fb_missing_logged = true;
+                        } else {
+                            log::debug!("still no framebuffer: {e}");
+                        }
+                    }
+                }
+            }
+            if failed {
+                next_screen_try = Instant::now() + SCREEN_RETRY;
             }
         }
         if let Some(addr) = tcp.as_mut().and_then(|t| t.poll(&mut device, &mut control)) {
@@ -847,19 +881,25 @@ fn run(args: Args) -> Result<(), String> {
             // --screen holds for the whole run
             if args.screen.is_none() {
                 output = control.output_config();
-                // from a window to a framebuffer device, back, or to another device: what is open is closed,
-                // and the output opened again
-                if (display.is_some() && output.is_fb()) || fb.as_ref().is_some_and(|f| !f.is_for(&output)) {
+                if output.is_off() {
                     display = None;
-                    fb = None;
-                    next_screen_try = Instant::now();
-                    screen_missing_logged = false;
-                }
-                if let Some(display) = display.as_mut() {
+                } else if let Some(display) = display.as_mut() {
                     if let Err(e) = display.apply(&output) {
                         log::error!("output {}: {e}", output.format());
                     }
+                } else {
+                    // a window again after none: opened now
+                    next_screen_try = Instant::now();
+                    screen_missing_logged = false;
                 }
+            }
+            // another framebuffer, or none: what is open is closed (the console is given back), and the new one opened
+            let wanted = control.fb_config();
+            if wanted != fb_config {
+                fb_config = wanted;
+                fb = None;
+                next_screen_try = Instant::now();
+                fb_missing_logged = false;
             }
         }
 
@@ -920,16 +960,23 @@ fn run(args: Args) -> Result<(), String> {
                 display.count_frame();
             }
             frames = frames.wrapping_add(1);
+            fps_frames += 1;
+            let since = fps_since.elapsed();
+            if since >= Duration::from_millis(500) {
+                control.fps = fps_frames as f32 / since.as_secs_f32();
+                fps_frames = 0;
+                fps_since = Instant::now();
+            }
         }
         if let Some(fb) = fb.as_mut().filter(|_| frame_due) {
             let (frame, width, height) = device.frame();
-            fb.present(frame, width, height, nodem.output, frames / 3);
+            fb.present(frame, width, height, nodem.fb, frames / 3);
         }
         // the window follows the frames; it is drawn without one only for what is not up to nodem
         // (uncovered, a menu): not more often than 60 times a second
         if let Some(display) = display.as_mut().filter(|d| frame_due || (d.wants_present() && now >= next_ui)) {
             let (frame, width, height) = device.frame();
-            display.present(frame, width, height, nodem.output, frames / 3);
+            display.present(frame, width, height, nodem.sdl2, frames / 3);
             next_ui = now + Duration::from_millis(16);
         } else {
             std::thread::sleep(next_frame.saturating_duration_since(now).min(Duration::from_millis(2)));

@@ -186,22 +186,24 @@ pub fn default_items(screens: &[String], output: &OutputConfig, info: &Info, sta
         OutputConfig::Window { frame: true, .. } => "frame",
         OutputConfig::Window { .. } => "window",
         OutputConfig::Screen { .. } => "screen",
-        OutputConfig::Fb { .. } => "fb",
+        OutputConfig::Off => "off",
     };
-    // a framebuffer device is no screen of the window kinds: they start at the first one
-    let current_screen = if output.is_fb() { "0".to_string() } else { output.screen().to_string() };
+    // without a window the kinds start at the first screen
+    let current_screen = output.screen().to_string();
     // the kind and the screen are changed one at a time, the other stays as it is
-    let types = ["window", "frame", "screen"]
+    let mut types: Vec<Item> = ["window", "frame", "screen"]
         .into_iter()
         .zip(["Window", "Frame", "Fullscreen"])
-        .map(|(value, label)| Item::command(label, format!("#output,{value}:{current_screen}")).checked(kind == value))
+        .map(|(value, label)| Item::command(label, format!("#sdl2,{value}:{current_screen}")).checked(kind == value))
         .collect();
+    // no window: a framebuffer (the "fb" entry) can be what shows the output
+    types.push(Item::command("Off", "#sdl2,off").checked(kind == "off"));
     let on_screens = screens
         .iter()
-        .filter(|_| !output.is_fb())
+        .filter(|_| !output.is_off())
         .filter_map(|line| {
             let (n, rest) = line.split_once(": ")?;
-            Some(Item::command(format!("{n}: {rest}"), format!("#output,{kind}:{n}")).checked(is_screen(line, output.screen())))
+            Some(Item::command(format!("{n}: {rest}"), format!("#sdl2,{kind}:{n}")).checked(is_screen(line, output.screen())))
         })
         .collect::<Vec<_>>();
     let mut menu = vec![Item::submenu("Type", types)];
@@ -982,14 +984,14 @@ mod tests {
         assert_eq!(items_at(&items, &[3])[1].label, "Output", "under Info in the Settings");
 
         let types = items_at(&items, &[3, 1, 0]);
-        assert_eq!(types.iter().map(|i| (i.label.as_str(), i.checked)).collect::<Vec<_>>(), [("Window", false), ("Frame", true), ("Fullscreen", false)]);
+        assert_eq!(types.iter().map(|i| (i.label.as_str(), i.checked)).collect::<Vec<_>>(), [("Window", false), ("Frame", true), ("Fullscreen", false), ("Off", false)]);
         // changing the type keeps the screen
-        assert!(matches!(&types[2].kind, Kind::Action(Action::Command(c)) if c == "#output,screen:1"));
+        assert!(matches!(&types[2].kind, Kind::Action(Action::Command(c)) if c == "#sdl2,screen:1"));
 
         let on_screen = items_at(&items, &[3, 1, 1]);
         assert_eq!(on_screen.iter().map(|i| i.checked).collect::<Vec<_>>(), [false, true]);
         // changing the screen keeps the type
-        assert!(matches!(&on_screen[0].kind, Kind::Action(Action::Command(c)) if c == "#output,frame:0"));
+        assert!(matches!(&on_screen[0].kind, Kind::Action(Action::Command(c)) if c == "#sdl2,frame:0"));
         assert!(items_at(&items, &[3, 6]).is_empty(), "an action has no items");
     }
 

@@ -1,20 +1,20 @@
-//! The outputs "fb:<n>" and "vfb:<width>x<height>:<format>": the image goes to a framebuffer, as the bytes of the
+//! The framebuffers "fb=<n>" and "fb=vfb:<width>x<height>:<format>": the image goes to a framebuffer, as the bytes of the
 //! pixel format it has.
 //!
-//! `fb:<n>` is the Linux framebuffer device `/dev/fb<n>`, such as the one the kernel makes of a small SPI panel (an
+//! `<n>` is the Linux framebuffer device `/dev/fb<n>`, such as the one the kernel makes of a small SPI panel (an
 //! ILI9486 or ILI9488 through `fbtft` or a `drm` panel driver with fbdev emulation). The driver does what the chip
 //! needs (its init sequence, the SPI transfers, the conversion to the 18 bit its interface takes): this only writes
 //! pixels in the format the device says it has, at its size. The device is written to with `write` rather than
 //! mapped: the drivers notice that, where a mapped page is only seen by their deferred io.
 //!
-//! `vfb:` is a framebuffer in memory of a size and format of choice, that a window (with the sdl2 feature) shows as
+//! `vfb:...` is a framebuffer in memory of a size and format of choice, that a window (with the sdl2 feature) shows as
 //! the bytes of that format: SDL is told what the memory is and converts it, so a wrong packing of the colors, or
 //! of the rows, is something to see. Without a window it is memory only, which the tests read.
 //!
-//! Either shows what the output of "#nodem" maps onto it, as a window does. Only the rows that changed since the last
+//! Either shows what the "fb" of "#nodem" maps onto it (or the animated border, without), as a window does. Only the rows that changed since the last
 //! frame are written, so that the deferred update of a driver, and with it the SPI bus, has as little as possible to send.
 
-use crate::config::{Colors, Mapping, OutputConfig, PixelKind, VirtualFb};
+use crate::config::{Colors, FbConfig, Mapping, PixelKind, VirtualFb};
 use crate::display::{Scratch, render};
 
 /// How the pixels of a framebuffer are laid out.
@@ -401,8 +401,11 @@ mod viewer {
 
     /// The window that shows the bytes of a framebuffer.
     pub struct Viewer {
-        window: sdl2::video::Window,
-        pump: sdl2::EventPump,
+        canvas: sdl2::render::Canvas<sdl2::video::Window>,
+        creator: sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+        /// Only one thing can own the events of SDL: with the window of the output there it has them (and
+        /// the window of the framebuffer is closed with that one), without it this window has.
+        pump: Option<sdl2::EventPump>,
         scale: u32,
         _sdl: sdl2::Sdl,
     }
@@ -427,20 +430,26 @@ mod viewer {
             // a small framebuffer is shown larger, so that its pixels are to see
             let scale = (800 / spec.width as u32).clamp(1, 4);
             let window = video.window(title, spec.width as u32 * scale, spec.height as u32 * scale).position_centered().build().map_err(|e| e.to_string())?;
-            let pump = sdl.event_pump()?;
-            Ok(Self { window, pump, scale, _sdl: sdl })
+            let pump = sdl.event_pump().ok();
+            // a renderer of its own: the surface of a window needs the event pump, which may be the output window's
+            sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "0");
+            let canvas = window.into_canvas().build().map_err(|e| e.to_string())?;
+            let creator = canvas.texture_creator();
+            Ok(Self { canvas, creator, pump, scale, _sdl: sdl })
         }
 
         /// Shows the memory as the format it is said to be in.
         pub fn show(&mut self, data: &mut [u8], format: &Format, kind: PixelKind) {
             let Ok(surface) = Surface::from_data(data, format.width as u32, format.height as u32, format.stride as u32, sdl_format(kind)) else { return };
-            let Ok(mut target) = self.window.surface(&self.pump) else { return };
-            let _ = surface.blit_scaled(Rect::new(0, 0, format.width as u32, format.height as u32), &mut target, Rect::new(0, 0, format.width as u32 * self.scale, format.height as u32 * self.scale));
-            let _ = target.update_window();
+            // the renderer is told what the memory is, and converts it
+            let Ok(texture) = self.creator.create_texture_from_surface(&surface) else { return };
+            self.canvas.clear();
+            let _ = self.canvas.copy(&texture, None, Rect::new(0, 0, format.width as u32 * self.scale, format.height as u32 * self.scale));
+            self.canvas.present();
         }
 
         pub fn poll(&mut self) -> bool {
-            !self.pump.poll_iter().any(|e| matches!(e, Event::Quit { .. }))
+            self.pump.as_mut().is_none_or(|pump| !pump.poll_iter().any(|e| matches!(e, Event::Quit { .. })))
         }
     }
 }
@@ -448,7 +457,7 @@ mod viewer {
 pub struct FbOutput {
     sink: Box<dyn Sink>,
     /// What it was opened for, to see if the output still asks for it.
-    target: OutputConfig,
+    target: FbConfig,
     pub format: Format,
     colors: Colors,
     outside: [u8; 3],
@@ -462,13 +471,13 @@ pub struct FbOutput {
 
 impl FbOutput {
     /// The framebuffer `output` names: a device, or one in memory that a window shows.
-    pub fn open(output: &OutputConfig) -> Result<Self, String> {
+    pub fn open(output: &FbConfig) -> Result<Self, String> {
         Self::open_with(output, true)
     }
 
     /// `window`: whether a framebuffer in memory is shown in a window (it needs the sdl2 feature).
-    pub fn open_with(output: &OutputConfig, window: bool) -> Result<Self, String> {
-        let (sink, format): (Box<dyn Sink>, Format) = match (output.virtual_fb(), output.fb_path()) {
+    pub fn open_with(output: &FbConfig, window: bool) -> Result<Self, String> {
+        let (sink, format): (Box<dyn Sink>, Format) = match (output.virtual_fb(), output.path()) {
             (Some(spec), _) => {
                 let format = Format::of_kind(spec);
                 #[cfg(feature = "sdl2")]
@@ -495,8 +504,13 @@ impl FbOutput {
         Err("a framebuffer device is only there on Linux (vfb: is a framebuffer in memory)".into())
     }
 
+    /// A framebuffer in memory, which has a window of its own.
+    pub fn is_virtual(&self) -> bool {
+        self.target.virtual_fb().is_some()
+    }
+
     /// Whether this is what `output` asks for.
-    pub fn is_for(&self, output: &OutputConfig) -> bool {
+    pub fn is_for(&self, output: &FbConfig) -> bool {
         self.target == *output
     }
 
@@ -515,7 +529,7 @@ impl FbOutput {
         self.shown.clear();
     }
 
-    /// Writes the frame; `mapping` is the "output" entry of "#nodem", `phase` animates the border of an output with none.
+    /// Writes the frame; `mapping` is the "fb" entry of "#nodem", `phase` animates the border of an output with none.
     pub fn present(&mut self, fb: &[u8], fb_w: u16, fb_h: u16, mapping: Option<Mapping>, phase: u32) {
         let panel = (self.format.width, self.format.height);
         render(fb, fb_w, fb_h, mapping, panel, phase, &self.colors, self.outside, &mut self.scratch, &mut self.image);
@@ -608,7 +622,7 @@ mod tests {
     fn every_virtual_format_gets_the_colors_in_the_right_place() {
         let mapping = Some(Mapping { x: 0, y: 0, scale_x: 1, scale_y: 1 });
         for (kind, name) in PixelKind::ALL {
-            let output = OutputConfig::parse(&format!("vfb:8x4:{name}")).unwrap();
+            let output = FbConfig::parse(&format!("vfb:8x4:{name}")).unwrap();
             let mut fb = FbOutput::open_with(&output, false).unwrap();
             assert!(fb.is_for(&output));
             fb.set_background_color([0, 0, 0]);
@@ -632,7 +646,7 @@ mod tests {
 
     #[test]
     fn only_the_rows_that_changed_are_written() {
-        let output = OutputConfig::parse("vfb:8x4:rgb565").unwrap();
+        let output = FbConfig::parse("vfb:8x4:rgb565").unwrap();
         let mut fb = FbOutput::open_with(&output, false).unwrap();
         let mapping = Some(Mapping { x: 0, y: 0, scale_x: 1, scale_y: 1 });
         let mut frame = frame();
@@ -651,10 +665,10 @@ mod tests {
 
     #[test]
     fn an_output_is_only_opened_for_what_it_asks() {
-        let a = OutputConfig::parse("vfb:8x4:rgb565").unwrap();
+        let a = FbConfig::parse("vfb:8x4:rgb565").unwrap();
         let fb = FbOutput::open_with(&a, false).unwrap();
-        assert!(!fb.is_for(&OutputConfig::parse("vfb:8x4:bgr565").unwrap()));
-        assert!(!fb.is_for(&OutputConfig::parse("fb:1").unwrap()));
-        assert!(FbOutput::open_with(&OutputConfig::parse("window:0").unwrap(), false).is_err());
+        assert!(!fb.is_for(&FbConfig::parse("vfb:8x4:bgr565").unwrap()));
+        assert!(!fb.is_for(&FbConfig::parse("1").unwrap()));
+        
     }
 }

@@ -196,9 +196,100 @@ mod device {
         }
     }
 
+    const FBIOGET_CON2FBMAP: libc::c_ulong = 0x460F;
+    const KDGETMODE: libc::c_ulong = 0x4B3B;
+    const KDSETMODE: libc::c_ulong = 0x4B3A;
+    const KD_TEXT: libc::c_int = 0;
+    const KD_GRAPHICS: libc::c_int = 1;
+    const VT_GETSTATE: libc::c_ulong = 0x5603;
+
+    /// `fb_con2fbmap`: which framebuffer a console is on.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Con2Fb {
+        console: u32,
+        framebuffer: u32,
+    }
+
+    /// `vt_stat`
+    #[repr(C)]
+    #[derive(Default)]
+    struct VtState {
+        active: u16,
+        signal: u16,
+        state: u16,
+    }
+
+    /// The text console (fbcon) draws on the framebuffer too: its cursor blinks and its text
+    /// comes back over a picture. While this is held the console is in graphics mode, where it
+    /// draws nothing; it is text again when this goes.
+    struct Console {
+        tty: std::fs::File,
+    }
+
+    impl Console {
+        /// Takes the console that is on the framebuffer `fb` (the open device, number `index`); `None`
+        /// when there is none to take, or it is not on this framebuffer, or it is not ours to take.
+        fn take(fb: &std::fs::File, index: Option<u32>) -> Option<Self> {
+            let tty = ["/dev/tty0", "/dev/console"].into_iter().find_map(|p| std::fs::OpenOptions::new().read(true).write(true).open(p).ok());
+            let Some(tty) = tty else {
+                log::debug!("no console to take from the framebuffer");
+                return None;
+            };
+            let fd = tty.as_raw_fd();
+            // which framebuffer the console that is shown is on: another one is none of our business
+            let mut vt = VtState::default();
+            // SAFETY: the requests fill in structures of the size the kernel's are.
+            unsafe {
+                if libc::ioctl(fd, VT_GETSTATE as _, &mut vt as *mut VtState) == 0 {
+                    let mut map = Con2Fb { console: vt.active as u32, framebuffer: 0 };
+                    if libc::ioctl(fb.as_raw_fd(), FBIOGET_CON2FBMAP as _, &mut map as *mut Con2Fb) == 0 && index.is_some_and(|i| i != map.framebuffer) {
+                        log::debug!("the console is on fb{}: left alone", map.framebuffer);
+                        return None;
+                    }
+                }
+            }
+            let mut mode: libc::c_int = KD_TEXT;
+            // SAFETY: KDGETMODE writes one int.
+            if unsafe { libc::ioctl(fd, KDGETMODE as _, &mut mode as *mut libc::c_int) } < 0 {
+                log::debug!("not a console: {}", std::io::Error::last_os_error());
+                return None;
+            }
+            if mode != KD_TEXT {
+                // something else (a display server) has it in graphics mode already
+                return None;
+            }
+            // SAFETY: KDSETMODE takes the mode as its argument.
+            if unsafe { libc::ioctl(fd, KDSETMODE as _, KD_GRAPHICS) } < 0 {
+                log::warn!("cannot take the console off the framebuffer (its text may show over the picture): {}", std::io::Error::last_os_error());
+                return None;
+            }
+            log::info!("console taken off the framebuffer");
+            Some(Self { tty })
+        }
+    }
+
+    impl Drop for Console {
+        fn drop(&mut self) {
+            // SAFETY: as above.
+            if unsafe { libc::ioctl(self.tty.as_raw_fd(), KDSETMODE as _, KD_TEXT) } < 0 {
+                log::warn!("cannot give the console back to the framebuffer: {}", std::io::Error::last_os_error());
+            } else {
+                log::info!("console back on the framebuffer");
+            }
+        }
+    }
+
+    /// The number of "/dev/fb<n>".
+    fn fb_index(path: &std::path::Path) -> Option<u32> {
+        path.file_name()?.to_str()?.strip_prefix("fb")?.parse().ok()
+    }
+
     pub struct Device {
         file: std::fs::File,
         path: std::path::PathBuf,
+        /// The text console is off the framebuffer while this is there (it is given back after the device is closed).
+        _console: Option<Console>,
     }
 
     impl Device {
@@ -217,7 +308,8 @@ mod device {
             let format = var.format(fix.line_length as usize).map_err(|e| format!("{}: {e}", path.display()))?;
             let id = String::from_utf8_lossy(&fix.id).trim_end_matches('\0').to_string();
             log::info!("framebuffer {} ({id}): {}x{}, {} bits per pixel", path.display(), format.width, format.height, format.bytes * 8);
-            Ok((Self { file, path: path.to_path_buf() }, format))
+            let console = Console::take(&file, fb_index(path));
+            Ok((Self { file, path: path.to_path_buf(), _console: console }, format))
         }
     }
 
@@ -234,6 +326,15 @@ mod device {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn the_number_of_a_device_is_in_its_name() {
+            assert_eq!(fb_index(std::path::Path::new("/dev/fb1")), Some(1));
+            assert_eq!(fb_index(std::path::Path::new("/dev/fb")), None);
+            assert_eq!(fb_index(std::path::Path::new("/dev/tty1")), None);
+            assert_eq!(std::mem::size_of::<Con2Fb>(), 8);
+            assert_eq!(std::mem::size_of::<VtState>(), 6);
+        }
 
         #[test]
         fn the_structures_are_the_size_of_the_kernel() {

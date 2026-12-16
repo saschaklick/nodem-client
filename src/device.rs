@@ -216,7 +216,8 @@ impl Device {
         let peripherals = self.peripherals.is_some();
         #[cfg(not(feature = "peripherals"))]
         let peripherals = false;
-        Info { instance, pid: std::process::id(), version: format!("{name} {version} {arch}/{color_mode}"), packages, pages, programs, peripherals }
+        let state = control.control_state.clone();
+        Info { instance, pid: std::process::id(), version: format!("{name} {version} {arch}/{color_mode}"), packages, pages, programs, peripherals, tcp_on: state.tcp_on, tcp_addr: state.tcp_addr, socket_on: state.socket_on }
     }
 
     /// The simulated peripherals, for the window that shows them.

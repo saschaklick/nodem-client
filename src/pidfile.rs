@@ -42,6 +42,11 @@ impl PidFile {
         Ok(Self { _file: file, pid_path, listen_path })
     }
 
+    /// The TCP port is closed.
+    pub fn clear_listen(&self) {
+        let _ = fs::remove_file(&self.listen_path);
+    }
+
     /// Where the control interface listens, e.g. "127.0.0.1:1234".
     pub fn set_listen(&self, addr: &str) {
         if let Err(e) = fs::write(&self.listen_path, format!("{addr}\n")) {

@@ -59,13 +59,21 @@ impl Input {
     }
 }
 
-/// Which port the control interface listens on (always on 127.0.0.1).
+/// Which port the control interface listens on (on the address of `bind`, 127.0.0.1 unless told otherwise).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Port {
     /// This one; tried again every `RETRY` until it is free.
     Fixed(u16),
     /// A random one from 1024 up; another is tried when it is taken, `RANDOM_TRIES` times.
     Random,
+}
+
+/// The address the control interface listens on unless told otherwise: this machine only.
+pub const BIND_DEFAULT: &str = "127.0.0.1";
+
+/// "bind": an IP address (`127.0.0.1`, `0.0.0.0` for all interfaces, `::1`, `::`).
+pub fn parse_bind(text: &str) -> Option<std::net::IpAddr> {
+    text.trim().parse().ok()
 }
 
 /// How long a fixed port is left alone after it could not be taken.
@@ -87,6 +95,7 @@ impl Port {
 /// The control interface's TCP port as configured: bound now, or later, or never.
 pub struct Listener {
     port: Option<Port>,
+    bind: std::net::IpAddr,
     tcp: Option<Server>,
     /// When the next attempt is due, while there is one to make.
     next: Option<Instant>,
@@ -94,10 +103,10 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// `None`: no port is opened at all.
-    pub fn new(port: Option<Port>) -> Self {
+    /// `None`: no port is opened at all. It listens on `bind`.
+    pub fn new(port: Option<Port>, bind: std::net::IpAddr) -> Self {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-        Self { port, tcp: None, next: port.map(|_| Instant::now()), seed: (nanos ^ ((std::process::id() as u64) << 32)) | 1 }
+        Self { port, bind, tcp: None, next: port.map(|_| Instant::now()), seed: (nanos ^ ((std::process::id() as u64) << 32)) | 1 }
     }
 
     fn random_port(&mut self) -> u16 {
@@ -110,11 +119,12 @@ impl Listener {
 
     /// Makes the due attempt to listen; the address once it succeeded.
     fn attempt(&mut self) -> Option<std::net::SocketAddr> {
+        let bind = self.bind;
         match self.port? {
-            Port::Fixed(port) => match Server::tcp(("127.0.0.1", port)) {
+            Port::Fixed(port) => match Server::tcp((bind, port)) {
                 Ok(tcp) => self.tcp = Some(tcp),
                 Err(e) => {
-                    log::warn!("cannot listen on 127.0.0.1:{port}: {e}; trying again in {} s", RETRY.as_secs());
+                    log::warn!("cannot listen on {bind}:{port}: {e}; trying again in {} s", RETRY.as_secs());
                     self.next = Some(Instant::now() + RETRY);
                     return None;
                 }
@@ -122,12 +132,12 @@ impl Listener {
             Port::Random => {
                 for _ in 0..RANDOM_TRIES {
                     let port = self.random_port();
-                    match Server::tcp(("127.0.0.1", port)) {
+                    match Server::tcp((bind, port)) {
                         Ok(tcp) => {
                             self.tcp = Some(tcp);
                             break;
                         }
-                        Err(e) => log::debug!("cannot listen on 127.0.0.1:{port}: {e}"),
+                        Err(e) => log::debug!("cannot listen on {bind}:{port}: {e}"),
                     }
                 }
                 if self.tcp.is_none() {
@@ -136,6 +146,16 @@ impl Listener {
             }
         }
         self.next = None;
+        let addr = self.tcp.as_ref().and_then(|t| t.local_addr().ok());
+        // the control interface has no login: only this machine is safe to let in
+        if addr.is_some() && !bind.is_loopback() {
+            log::warn!("the control interface listens on {bind}, which is not this machine only: anyone who can reach it controls the client");
+        }
+        addr
+    }
+
+    /// The address it listens on, while it does.
+    pub fn addr(&self) -> Option<std::net::SocketAddr> {
         self.tcp.as_ref().and_then(|t| t.local_addr().ok())
     }
 
@@ -343,21 +363,30 @@ mod port_tests {
 
     #[test]
     fn random_ports_are_from_1024_up() {
-        let mut l = Listener::new(Some(Port::Random));
+        let mut l = Listener::new(Some(Port::Random), std::net::Ipv4Addr::LOCALHOST.into());
         assert!((0..1000).all(|_| l.random_port() >= 1024));
     }
 
     #[test]
+    fn bind_is_an_ip_address() {
+        assert_eq!(parse_bind("0.0.0.0"), Some(std::net::Ipv4Addr::UNSPECIFIED.into()));
+        assert_eq!(parse_bind(" ::1 "), Some(std::net::Ipv6Addr::LOCALHOST.into()));
+        assert_eq!(parse_bind(BIND_DEFAULT), Some(std::net::Ipv4Addr::LOCALHOST.into()));
+        assert_eq!(parse_bind("localhost"), None);
+        assert_eq!(parse_bind(""), None);
+    }
+
+    #[test]
     fn random_binds_and_none_does_not() {
-        let mut l = Listener::new(Some(Port::Random));
+        let mut l = Listener::new(Some(Port::Random), std::net::Ipv4Addr::LOCALHOST.into());
         assert!(l.attempt().is_some_and(|a| a.port() >= 1024));
-        assert!(Listener::new(None).next.is_none());
+        assert!(Listener::new(None, std::net::Ipv4Addr::LOCALHOST.into()).next.is_none());
     }
 
     #[test]
     fn a_taken_fixed_port_is_tried_again_later() {
         let taken = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut l = Listener::new(Some(Port::Fixed(taken.local_addr().unwrap().port())));
+        let mut l = Listener::new(Some(Port::Fixed(taken.local_addr().unwrap().port())), std::net::Ipv4Addr::LOCALHOST.into());
         assert!(l.attempt().is_none());
         assert!(l.next.is_some_and(|at| at > Instant::now() + Duration::from_secs(9)));
         drop(taken);

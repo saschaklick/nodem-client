@@ -27,6 +27,17 @@ enum Ret {
     MalformedValue = 2,
 }
 
+/// The control interfaces as they are now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ControlState {
+    /// The TCP port is open.
+    pub tcp_on: bool,
+    /// "<bind>:<port>": where it listens, or where it would (the port may be "random").
+    pub tcp_addr: String,
+    /// The local socket is open.
+    pub socket_on: bool,
+}
+
 pub struct ClientControl {
     pub store: Store,
     /// Size of the package currently loaded from the store, 0 if none; set by the device.
@@ -37,6 +48,11 @@ pub struct ClientControl {
     pub remote: bool,
     restart: bool,
     quit: bool,
+    /// "#control": what to open (true) or close (false), until the main loop has done it.
+    control_tcp: Option<bool>,
+    control_socket: Option<bool>,
+    /// What the control interfaces are now, for the menu; kept up to date by the main loop.
+    pub control_state: ControlState,
     /// There is a `peripherals.json`; set by the device when it boots.
     #[cfg(feature = "peripherals")]
     pub has_peripherals: bool,
@@ -60,6 +76,9 @@ impl ClientControl {
             remote: false,
             restart: false,
             quit: false,
+            control_tcp: None,
+            control_socket: None,
+            control_state: ControlState::default(),
             #[cfg(feature = "peripherals")]
             has_peripherals: false,
             #[cfg(feature = "peripherals")]
@@ -162,6 +181,16 @@ impl ClientControl {
     /// Commands are read line by line (not the data of an upload).
     pub fn in_line_mode(&self) -> bool {
         self.loader_mode == ControlMode::LineMode
+    }
+
+    /// "#control,tcp,<0|1>": the TCP port is to be opened or closed.
+    pub fn take_control_tcp(&mut self) -> Option<bool> {
+        self.control_tcp.take()
+    }
+
+    /// "#control,socket,<0|1>": the local socket is to be opened or closed.
+    pub fn take_control_socket(&mut self) -> Option<bool> {
+        self.control_socket.take()
     }
 
     /// "#quit": set until taken, and only taken after the reply has been sent.
@@ -397,6 +426,22 @@ impl IControl for ClientControl {
                         log::warn!("#wifi: {e}");
                         ret = Ret::Error;
                     }
+                }
+            }
+            // "#control,tcp|socket,<0|1>": opens or closes a control interface. Not over the cloud:
+            // it could close the way back, or open a port.
+            "control" => {
+                let (which, on) = args.split_once(',').unwrap_or((args, ""));
+                let on = match on.trim() {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                };
+                match (which.trim(), on) {
+                    _ if self.remote => ret = Ret::Error,
+                    ("tcp", Some(on)) => self.control_tcp = Some(on),
+                    ("socket", Some(on)) => self.control_socket = Some(on),
+                    _ => ret = Ret::MalformedValue,
                 }
             }
             "stat" => self.stat(res),

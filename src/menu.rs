@@ -116,6 +116,10 @@ pub struct Info {
     pub programs: Vec<(u8, String)>,
     /// There are simulated peripherals to show (the menu has an entry for them).
     pub peripherals: bool,
+    /// The control interfaces: the TCP port (with "<bind>:<port>") and the local socket.
+    pub tcp_on: bool,
+    pub tcp_addr: String,
+    pub socket_on: bool,
 }
 
 /// A line is a menu row: one line, not wider than this.
@@ -214,7 +218,12 @@ pub fn default_items(screens: &[String], output: &OutputConfig, info: &Info, sta
         ("Bottom right", Some(Corner::BottomRight)),
     ];
     let overlay_items = corners.into_iter().map(|(label, corner)| Item::command(label, format!("#overlay,{}", Corner::format_setting(corner))).checked(overlay == corner)).collect();
-    let general = vec![Item::submenu("Info", info_items(info)), Item::submenu("Output", menu), Item::separator(), status_item, Item::submenu("Overlay", overlay_items), Item::command("Restart", "#reset")];
+    // the check boxes open and close the interfaces; what they listen on is in the label
+    let control_items = vec![
+        Item::command(row_text(&format!("TCP {}", info.tcp_addr)), format!("#control,tcp,{}", u8::from(!info.tcp_on))).checkbox(info.tcp_on),
+        Item::command(row_text(&format!("Socket - pid {}", info.pid)), format!("#control,socket,{}", u8::from(!info.socket_on))).checkbox(info.socket_on),
+    ];
+    let general = vec![Item::submenu("Info", info_items(info)), Item::submenu("Output", menu), Item::separator(), status_item, Item::submenu("Overlay", overlay_items), Item::submenu("Control", control_items), Item::command("Restart", "#reset")];
     // what runs is the first thing the menu says
     let mut items = Vec::new();
     if !info.instance.is_empty() {
@@ -967,7 +976,20 @@ mod tests {
         assert_eq!(on_screen.iter().map(|i| i.checked).collect::<Vec<_>>(), [false, true]);
         // changing the screen keeps the type
         assert!(matches!(&on_screen[0].kind, Kind::Action(Action::Command(c)) if c == "#output,frame:0"));
-        assert!(items_at(&items, &[3, 5]).is_empty(), "an action has no items");
+        assert!(items_at(&items, &[3, 6]).is_empty(), "an action has no items");
+    }
+
+    #[test]
+    fn control_has_check_boxes_for_the_tcp_port_and_the_socket() {
+        let output = OutputConfig::parse("window:0").unwrap();
+        let info = Info { pid: 4242, tcp_on: true, tcp_addr: "127.0.0.1:4997".into(), socket_on: false, ..Info::default() };
+        let items = default_items(&[], &output, &info, true, None);
+        let control = items_at(&items, &[3, 5]);
+        assert_eq!(control.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["TCP 127.0.0.1:4997", "Socket - pid 4242"]);
+        assert_eq!(control.iter().map(|i| (i.boxed, i.checked)).collect::<Vec<_>>(), [(true, true), (true, false)]);
+        // a click flips each
+        assert!(matches!(&control[0].kind, Kind::Action(Action::Command(c)) if c == "#control,tcp,0"));
+        assert!(matches!(&control[1].kind, Kind::Action(Action::Command(c)) if c == "#control,socket,1"));
     }
 
     #[test]
@@ -1173,10 +1195,10 @@ mod tests {
         let on = default_items(&[], &output, &Info::default(), true, None);
         assert_eq!(on.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Pages", "Programs", "", "Settings", "", "Quit"]);
         let general = items_at(&on, &[3]);
-        assert_eq!(general.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Info", "Output", "", "Status", "Overlay", "Restart"]);
+        assert_eq!(general.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Info", "Output", "", "Status", "Overlay", "Control", "Restart"]);
         assert!(general[3].checked, "marked while it is on");
         assert!(matches!(&general[0].kind, Kind::Submenu(_)), "Info is on top");
-        assert!(matches!(&general[5].kind, Kind::Action(Action::Command(c)) if c == "#reset"), "Restart is last");
+        assert!(matches!(&general[6].kind, Kind::Action(Action::Command(c)) if c == "#reset"), "Restart is last");
         // a click flips it
         assert!(matches!(&general[3].kind, Kind::Action(Action::Command(c)) if c == "#status,0"));
 

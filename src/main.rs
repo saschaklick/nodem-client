@@ -64,9 +64,13 @@ OPTIONS:
       --host <HOST>     cloud host[:port] [default: cloud_host of the conf dir's config]
       --page <N>        show page N after the intro [default: page 0, else program 0]
       --program <N>     run program N after the intro instead
-      --port <PORT>     port of the TCP control interface on 127.0.0.1, instead of the \"port\" of the
+      --port <PORT>     port of the TCP control interface, instead of the \"port\" of the
                         configuration: a number (tried again every 10 s until it is free), or
                         random (a random one from 1024 up, 10 tries) [default: no port is opened]
+      --bind <ADDRESS>  IP address the port listens on, instead of the \"bind\" of the configuration:
+                        0.0.0.0 for all interfaces (the interface has no login!) [default: 127.0.0.1]
+      --no-socket       do not open the local control socket (--attach needs it), instead of
+                        \"socket=0\" in the configuration [default: it is open]
   -s, --scale <N>       window pixels per nodem pixel [default: 5]
       --menu <DRIVER>   where the context menu (right click) is drawn, instead of the \"menu\" of the
                         instance's configuration: sdl2popup[:<scale>] (borderless windows of their own, 2 window
@@ -103,6 +107,8 @@ struct Args {
     host: Option<String>,
     start: Start,
     port: Option<transport::Port>,
+    bind: Option<std::net::IpAddr>,
+    no_socket: bool,
     scale: u32,
     screen: Option<u32>,
     menu: Option<config::MenuDriver>,
@@ -131,6 +137,8 @@ fn parse_args() -> Result<Option<Args>, String> {
         host: None,
         start: Start::Default,
         port: None,
+        bind: None,
+        no_socket: false,
         scale: 5,
         screen: None,
         menu: None,
@@ -169,6 +177,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 let n = value(&arg)?.parse().map_err(|_| format!("{arg} needs a number 0-255"))?;
                 args.start = if arg == "--page" { Start::Page(n) } else { Start::Program(n) };
             }
+            "--bind" => args.bind = Some(transport::parse_bind(&value("--bind")?).ok_or("--bind is an IP address, such as 127.0.0.1 or 0.0.0.0")?),
             "--port" => args.port = Some(transport::Port::parse(&value("--port")?).ok_or("--port is a number 1-65535, or random")?),
             "-s" | "--scale" => {
                 args.scale = value("--scale")?.parse().ok().filter(|s| (1..=64).contains(s)).ok_or("--scale must be 1-64")?
@@ -180,6 +189,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "-a" | "--attach" => args.attach = Some(iter.next_if(|next| !next.starts_with('-'))),
             "-c" | "--command" => args.commands.push(value("--command")?),
             "-i" | "--interactive" => args.interactive = true,
+            "--no-socket" => args.no_socket = true,
             "--detached" => args.detached = true,
             "--log" => args.log = value("--log")?.parse().map_err(|_| "unknown log level".to_string())?,
             _ => return Err(format!("unknown option {arg}")),
@@ -637,15 +647,33 @@ fn run(args: Args) -> Result<(), String> {
     if port.is_none() {
         log::info!("no port: the control interface is not opened (see --port)");
     }
-    let mut tcp = transport::Listener::new(port);
+    let bind = args.bind.unwrap_or_else(|| {
+        control.store.get_str("bind").filter(|b| !b.trim().is_empty()).and_then(|b| {
+            let bind = transport::parse_bind(b);
+            if bind.is_none() {
+                log::error!("bind={b}: not an IP address; using {}", transport::BIND_DEFAULT);
+            }
+            bind
+        }).unwrap_or_else(|| transport::parse_bind(transport::BIND_DEFAULT).expect("valid default"))
+    });
+    // what the menu's check box opens when no port was configured
+    let tcp_port = port.unwrap_or(transport::Port::Random);
+    let mut tcp = port.map(|port| transport::Listener::new(Some(port), bind));
     // what --attach connects to
-    let mut local = match transport::Server::local(control.store.dir()) {
-        Ok(server) => Some(server),
-        Err(e) => {
-            log::error!("no local control socket (--attach does not work): {e}");
-            None
+    let socket_off = args.no_socket || control.store.get_str("socket").is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    let mut local = if socket_off {
+        log::info!("no local control socket (--attach does not work): turned off");
+        None
+    } else {
+        match transport::Server::local(control.store.dir()) {
+            Ok(server) => Some(server),
+            Err(e) => {
+                log::error!("no local control socket (--attach does not work): {e}");
+                None
+            }
         }
     };
+    let mut shown_state = control::ControlState::default();
     let mut console = args.interactive.then(transport::Console::start);
 
     let mut output = match args.screen {
@@ -697,7 +725,7 @@ fn run(args: Args) -> Result<(), String> {
                 }
             }
         }
-        if let Some(addr) = tcp.poll(&mut device, &mut control) {
+        if let Some(addr) = tcp.as_mut().and_then(|t| t.poll(&mut device, &mut control)) {
             log::info!("listening on tcp {addr}");
             pidfile.set_listen(&addr.to_string());
         }
@@ -716,12 +744,61 @@ fn run(args: Args) -> Result<(), String> {
 
         // only once the reply has been sent
         quit |= control.take_quit();
-        if quit && !tcp.pending() && !local.as_ref().is_some_and(|l| l.pending()) {
+        let tcp_pending = tcp.as_ref().is_some_and(|t| t.pending());
+        if quit && !tcp_pending && !local.as_ref().is_some_and(|l| l.pending()) {
             log::info!("quit");
             return Ok(());
         }
+        // "#control": once the reply of whoever asked has been sent
+        if !tcp_pending && !local.as_ref().is_some_and(|l| l.pending()) {
+            if let Some(on) = control.take_control_tcp() {
+                if on {
+                    if tcp.is_none() {
+                        log::info!("control: tcp port opened");
+                        tcp = Some(transport::Listener::new(Some(tcp_port), bind));
+                    }
+                } else if tcp.take().is_some() {
+                    log::info!("control: tcp port closed");
+                    pidfile.clear_listen();
+                }
+            }
+            if let Some(on) = control.take_control_socket() {
+                if on && local.is_none() {
+                    match transport::Server::local(control.store.dir()) {
+                        Ok(server) => {
+                            log::info!("control: local socket opened");
+                            local = Some(server);
+                        }
+                        Err(e) => log::error!("control: local socket: {e}"),
+                    }
+                } else if !on && local.take().is_some() {
+                    log::info!("control: local socket closed");
+                    #[cfg(unix)]
+                    let _ = std::fs::remove_file(control.store.dir().join("control.sock"));
+                }
+            }
+        }
+        // the menu tells what is open
+        let state = control::ControlState {
+            tcp_on: tcp.is_some(),
+            tcp_addr: match tcp.as_ref().and_then(|t| t.addr()) {
+                Some(addr) => addr.to_string(),
+                None => match tcp_port {
+                    transport::Port::Fixed(port) => format!("{bind}:{port}"),
+                    transport::Port::Random => format!("{bind}:random"),
+                },
+            },
+            socket_on: local.is_some(),
+        };
+        if state != shown_state {
+            control.control_state = state.clone();
+            shown_state = state;
+            if let Some(display) = display.as_mut() {
+                display.set_info(device.info(&mut control));
+            }
+        }
         restart |= control.take_restart();
-        if restart && !tcp.pending() && !local.as_ref().is_some_and(|l| l.pending()) {
+        if restart && !tcp_pending && !local.as_ref().is_some_and(|l| l.pending()) {
             restart = false;
             log::info!("reset");
             control.ensure_defaults();

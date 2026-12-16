@@ -7,7 +7,7 @@
 //!
 //! Without the "sdl2" feature this is a stub that never opens a window.
 
-use crate::config::{Colors, Corner, MenuDriver, Mapping, OutputConfig};
+use crate::config::{Colors, Corner, MenuDriver, Mapping, OutputConfig, Render};
 use crate::menu::{Action, Info};
 use crate::device::framebuffer_size;
 
@@ -215,7 +215,8 @@ mod window {
     use sdl2::rect::Rect;
     use sdl2::surface::Surface;
     use sdl2::mouse::{Cursor, MouseButton, SystemCursor};
-    use sdl2::video::{Window, WindowPos};
+    use sdl2::render::{Canvas, TextureCreator};
+    use sdl2::video::{Window, WindowContext, WindowPos};
     use sdl2::{EventPump, VideoSubsystem};
     use std::time::{Duration, Instant};
 
@@ -297,6 +298,52 @@ mod window {
         }
     }
 
+    /// What the window is drawn with: the surface of the window (the CPU copies and scales every
+    /// frame), or a renderer (the GPU scales textures; SDL falls back to its own software
+    /// renderer when there is no GPU, the drawing is the same).
+    enum Target {
+        Cpu(Window),
+        Gpu { canvas: Canvas<Window>, creator: TextureCreator<WindowContext> },
+    }
+
+    impl Target {
+        fn window(&self) -> &Window {
+            match self {
+                Self::Cpu(window) => window,
+                Self::Gpu { canvas, .. } => canvas.window(),
+            }
+        }
+
+        fn window_mut(&mut self) -> &mut Window {
+            match self {
+                Self::Cpu(window) => window,
+                Self::Gpu { canvas, .. } => canvas.window_mut(),
+            }
+        }
+    }
+
+    /// Where the frame rate and the status go: the frame rate in the corner, the status next to
+    /// it on the side of the window's middle. The sizes are of the images, the result is of the
+    /// window (`ww` x `wh`).
+    fn overlay_places(corner: Corner, (ww, wh): (i32, i32), fps: (i32, i32), status: Option<(i32, i32)>) -> (Rect, Option<Rect>) {
+        let m = crate::overlay::MARGIN;
+        let size = |(w, h): (i32, i32)| (w * crate::overlay::SCALE, h * crate::overlay::SCALE);
+        let right = matches!(corner, Corner::TopRight | Corner::BottomRight);
+        let (w, h) = size(fps);
+        let y = match corner {
+            Corner::TopLeft | Corner::TopRight => m,
+            Corner::BottomLeft | Corner::BottomRight => wh - h - m,
+        };
+        let x = if right { ww - w - m } else { m };
+        let status = status.map(|status| {
+            let (sw, sh) = size(status);
+            let gap = 2 * crate::overlay::SCALE;
+            let sx = if right { x - gap - sw } else { x + w + gap };
+            Rect::new(sx, y + (h - sh) / 2, sw as u32, sh as u32)
+        });
+        (Rect::new(x, y, w as u32, h as u32), status)
+    }
+
     /// The window icon: 128x128 RGBA, rendered from assets/nodem-client.svg (assets/make-icons.sh).
     const ICON: &[u8] = include_bytes!("../assets/icon-128.rgba");
 
@@ -330,7 +377,8 @@ mod window {
     }
 
     pub struct Display {
-        window: Window,
+        target: Target,
+        render: Render,
         /// The window title: the name of the instance.
         title: String,
         colors: Colors,
@@ -390,14 +438,40 @@ mod window {
     impl Display {
         /// `scale`: window pixels per image pixel of a window that has no size of its own; `size`:
         /// the image's, see `panel_size()`.
-        pub fn new(title: &str, scale: u32, output: &OutputConfig, size: (u16, u16)) -> Result<Self, String> {
+        pub fn new(title: &str, scale: u32, output: &OutputConfig, size: (u16, u16), render: Render) -> Result<Self, String> {
             let sdl = sdl2::init()?;
             let video = sdl.video()?;
-            let window = Self::build(&sdl, &video, title, output, scale, size)?;
+            let target = Self::target(&sdl, &video, title, output, scale, size, render)?;
             let pump = sdl.event_pump()?;
             let move_cursor = Cursor::from_system(SystemCursor::SizeAll).ok();
             let arrow_cursor = Cursor::from_system(SystemCursor::Arrow).ok();
-            Ok(Self { window, title: title.to_string(), colors: Colors::default(), #[cfg(feature = "peripherals")] peripherals_view: None, #[cfg(feature = "peripherals")] peripherals: None, #[cfg(feature = "peripherals")] peripherals_place: None, outside: [16, 16, 16], drag: None, menu: None, menu_driver: MenuDriver::default(), overlay: None, fps_frames: 0, fps_since: Instant::now(), fps: None, online: "offl", text: None, shown: Shown { stale: true, ..Shown::default() }, scratch: Scratch::default(), info: Info::default(), status: true, view: None, picked: None, focus_lost: None, cursor_hide_at: None, moved: None, quiet_until: Instant::now() + SETTLE, move_cursor, arrow_cursor, pump, video, scale, output: output.clone(), size, image: Vec::new(), sdl })
+            Ok(Self { target, render, title: title.to_string(), colors: Colors::default(), #[cfg(feature = "peripherals")] peripherals_view: None, #[cfg(feature = "peripherals")] peripherals: None, #[cfg(feature = "peripherals")] peripherals_place: None, outside: [16, 16, 16], drag: None, menu: None, menu_driver: MenuDriver::default(), overlay: None, fps_frames: 0, fps_since: Instant::now(), fps: None, online: "offl", text: None, shown: Shown { stale: true, ..Shown::default() }, scratch: Scratch::default(), info: Info::default(), status: true, view: None, picked: None, focus_lost: None, cursor_hide_at: None, moved: None, quiet_until: Instant::now() + SETTLE, move_cursor, arrow_cursor, pump, video, scale, output: output.clone(), size, image: Vec::new(), sdl })
+        }
+
+        /// The window of `output`, drawn the way `render` says. When there is no renderer to have
+        /// (SDL says so), the surface of the window is what is drawn on.
+        fn target(sdl: &sdl2::Sdl, video: &VideoSubsystem, title: &str, output: &OutputConfig, scale: u32, size: (u16, u16), render: Render) -> Result<Target, String> {
+            let window = Self::build(sdl, video, title, output, scale, size)?;
+            if render == Render::Cpu {
+                return Ok(Target::Cpu(window));
+            }
+            // the picture is scaled by whole pixels, not smoothed
+            sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "0");
+            // no vsync: the client paces the frames itself
+            match window.into_canvas().build() {
+                Ok(canvas) => {
+                    let info = canvas.info();
+                    let gpu = info.flags & sdl2::sys::SDL_RendererFlags::SDL_RENDERER_ACCELERATED as u32 != 0;
+                    log::info!("renderer {} ({})", info.name, if gpu { "gpu" } else { "cpu" });
+                    let creator = canvas.texture_creator();
+                    Ok(Target::Gpu { canvas, creator })
+                }
+                Err(e) => {
+                    // the window went with it: another one for the surface
+                    log::warn!("no renderer ({e}): drawing on the surface of the window");
+                    Ok(Target::Cpu(Self::build(sdl, video, title, output, scale, size)?))
+                }
+            }
         }
 
         fn build(sdl: &sdl2::Sdl, video: &VideoSubsystem, title: &str, output: &OutputConfig, scale: u32, size: (u16, u16)) -> Result<Window, String> {
@@ -476,7 +550,7 @@ mod window {
         /// the old window stays.
         pub fn apply(&mut self, output: &OutputConfig) -> Result<(), String> {
             if !output.same_output(&self.output) {
-                self.window = Self::build(&self.sdl, &self.video, &self.title, output, self.scale, self.size)?;
+                self.target = Self::target(&self.sdl, &self.video, &self.title, output, self.scale, self.size, self.render)?;
                 self.output = output.clone();
                 self.drag = None;
                 self.moved = None;
@@ -638,9 +712,9 @@ mod window {
 
         /// Keeps the place the window is at now in the output.
         fn note_moved(&mut self) {
-            let Ok(index) = self.window.display_index() else { return };
+            let Ok(index) = self.target.window().display_index() else { return };
             let Ok(bounds) = self.video.display_bounds(index) else { return };
-            let (x, y) = self.window.position();
+            let (x, y) = self.target.window().position();
             if !self.output.is_fullscreen() {
                 let new = Some((x - bounds.x(), y - bounds.y()));
                 // may have been moved to another screen
@@ -656,7 +730,7 @@ mod window {
         pub fn poll_events(&mut self) -> bool {
             let frame = self.output.is_frame();
             let mut moved = false;
-            let main_id = self.window.id();
+            let main_id = self.target.window().id();
             for event in self.pump.poll_iter() {
                 // keys that press the buttons of the peripherals, whichever window has the keyboard
                 #[cfg(feature = "peripherals")]
@@ -773,7 +847,7 @@ mod window {
                         let opened = match self.menu_driver {
                             MenuDriver::Sdl2Popup(_) => Some((global_mouse(), (0, 0))),
                             MenuDriver::Sdl2(_) => {
-                                let (w, h) = self.window.size();
+                                let (w, h) = self.target.window().size();
                                 Some((local, (w as i32, h as i32)))
                             }
                             // where the output shows the surface
@@ -797,7 +871,7 @@ mod window {
                         Some(drag) => {
                             let mouse = global_mouse();
                             let at = |axis: i32| WindowPos::Positioned(axis);
-                            self.window.set_position(at(drag.window.0 + mouse.0 - drag.mouse.0), at(drag.window.1 + mouse.1 - drag.mouse.1));
+                            self.target.window_mut().set_position(at(drag.window.0 + mouse.0 - drag.mouse.0), at(drag.window.1 + mouse.1 - drag.mouse.1));
                         }
                         None => {
                             // the move cursor shows where the frame can be grabbed
@@ -808,7 +882,7 @@ mod window {
                         }
                     },
                     Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } if frame && x < GRIP && y < GRIP => {
-                        self.drag = Some(Drag { mouse: global_mouse(), window: self.window.position() });
+                        self.drag = Some(Drag { mouse: global_mouse(), window: self.target.window().position() });
                         unsafe { sdl2::sys::SDL_CaptureMouse(sdl2::sys::SDL_bool::SDL_TRUE) };
                     }
                     Event::MouseButtonUp { mouse_btn: MouseButton::Left, .. } if self.drag.take().is_some() => {
@@ -886,11 +960,11 @@ mod window {
                 let (width, height) = self.output.size();
                 if !self.output.is_fullscreen() && (width == 0 || height == 0) {
                     let (w, h) = Self::window_size(&self.output, self.scale, self.size);
-                    let _ = self.window.set_size(w, h);
+                    let _ = self.target.window_mut().set_size(w, h);
                     self.quiet_until = Instant::now() + SETTLE;
                     // keeps it where it was, unless it has a place of its own
                     if self.output.pos().is_none() {
-                        let _ = self.window.set_position(WindowPos::Centered, WindowPos::Centered);
+                        let _ = self.target.window_mut().set_position(WindowPos::Centered, WindowPos::Centered);
                     }
                 }
             }
@@ -898,46 +972,77 @@ mod window {
             let Ok(image) = Surface::from_data(&mut self.image, fb_w as u32, fb_h as u32, fb_w as u32 * 3, PixelFormatEnum::RGB24) else {
                 return;
             };
-            let Ok(mut window_surface) = self.window.surface(&self.pump) else { return };
-
-            let (ww, wh) = (window_surface.width(), window_surface.height());
-            let (tw, th) = fit(fb_w as u32, fb_h as u32, ww, wh);
-            let target = Rect::new((ww.saturating_sub(tw) / 2) as i32, (wh.saturating_sub(th) / 2) as i32, tw.max(1), th.max(1));
-            // the image covers the window, or the rest of it is the background
-            if tw < ww || th < wh {
-                let _ = window_surface.fill_rect(None, Color::RGB(self.outside[0], self.outside[1], self.outside[2]));
-            }
-            // blitting converts to the format of the window
-            let _ = image.blit_scaled(Rect::new(0, 0, fb_w as u32, fb_h as u32), &mut window_surface, target);
-            self.view = Some(View { target: (target.x(), target.y(), target.width() as i32, target.height() as i32), panel, fb: fb_size, mapping });
-            // the frame rate sits in the corner, the status next to it on the side of the window's middle
-            if let (Some(corner), Some(fps)) = (self.overlay, fps_text) {
-                let online = self.online;
-                let text = self.text.get_or_insert_with(crate::overlay::TextOverlay::new);
-                let images: Vec<_> = [fps.as_str(), online].into_iter().filter_map(|t| text.image(t)).filter_map(|i| i.convert_format(window_surface.pixel_format_enum()).ok()).collect();
-                if let [fps, rest @ ..] = images.as_slice() {
-                    let (m, ww, wh) = (crate::overlay::MARGIN, ww as i32, wh as i32);
-                    let size = |i: &sdl2::surface::Surface| (i.width() as i32 * crate::overlay::SCALE, i.height() as i32 * crate::overlay::SCALE);
-                    let right = matches!(corner, Corner::TopRight | Corner::BottomRight);
-                    let (w, h) = size(fps);
-                    let y = match corner {
-                        Corner::TopLeft | Corner::TopRight => m,
-                        Corner::BottomLeft | Corner::BottomRight => wh - h - m,
-                    };
-                    let x = if right { ww - w - m } else { m };
-                    let _ = fps.blit_scaled(Rect::new(0, 0, fps.width(), fps.height()), &mut window_surface, Rect::new(x, y, w as u32, h as u32));
-                    if let Some(status) = rest.first() {
-                        let (sw, sh) = size(status);
-                        let gap = 2 * crate::overlay::SCALE;
-                        let sx = if right { x - gap - sw } else { x + w + gap };
-                        let _ = status.blit_scaled(Rect::new(0, 0, status.width(), status.height()), &mut window_surface, Rect::new(sx, y + (h - sh) / 2, sw as u32, sh as u32));
+            let overlay = match (self.overlay, fps_text) {
+                (Some(corner), Some(fps)) => {
+                    let online = self.online;
+                    let text = self.text.get_or_insert_with(crate::overlay::TextOverlay::new);
+                    let mut images = [fps.as_str(), online].into_iter().filter_map(|t| text.image(t));
+                    images.next().map(|fps| (corner, fps, images.next()))
+                }
+                _ => None,
+            };
+            let view = |view: &mut Option<View>, target: Rect| {
+                *view = Some(View { target: (target.x(), target.y(), target.width() as i32, target.height() as i32), panel, fb: fb_size, mapping });
+            };
+            match &mut self.target {
+                Target::Cpu(window) => {
+                    let Ok(mut window_surface) = window.surface(&self.pump) else { return };
+                    let (ww, wh) = (window_surface.width(), window_surface.height());
+                    let (tw, th) = fit(fb_w as u32, fb_h as u32, ww, wh);
+                    let target = Rect::new((ww.saturating_sub(tw) / 2) as i32, (wh.saturating_sub(th) / 2) as i32, tw.max(1), th.max(1));
+                    // the image covers the window, or the rest of it is the background
+                    if tw < ww || th < wh {
+                        let _ = window_surface.fill_rect(None, Color::RGB(self.outside[0], self.outside[1], self.outside[2]));
                     }
+                    // blitting converts to the format of the window
+                    let _ = image.blit_scaled(Rect::new(0, 0, fb_w as u32, fb_h as u32), &mut window_surface, target);
+                    view(&mut self.view, target);
+                    if let Some((corner, fps, status)) = &overlay {
+                        let format = window_surface.pixel_format_enum();
+                        let (fps, status) = (fps.convert_format(format).ok(), status.as_ref().and_then(|s| s.convert_format(format).ok()));
+                        if let Some(fps) = fps {
+                            let size = |i: &Surface| (i.width() as i32, i.height() as i32);
+                            let (at, status_at) = overlay_places(*corner, (ww as i32, wh as i32), size(&fps), status.as_ref().map(size));
+                            let _ = fps.blit_scaled(Rect::new(0, 0, fps.width(), fps.height()), &mut window_surface, at);
+                            if let (Some(status), Some(at)) = (&status, status_at) {
+                                let _ = status.blit_scaled(Rect::new(0, 0, status.width(), status.height()), &mut window_surface, at);
+                            }
+                        }
+                    }
+                    if let Some(menu) = &mut self.menu {
+                        menu.draw_overlay(&mut window_surface);
+                    }
+                    let _ = window_surface.update_window();
+                }
+                Target::Gpu { canvas, creator } => {
+                    let (ww, wh) = canvas.output_size().unwrap_or((1, 1));
+                    let (tw, th) = fit(fb_w as u32, fb_h as u32, ww, wh);
+                    let target = Rect::new((ww.saturating_sub(tw) / 2) as i32, (wh.saturating_sub(th) / 2) as i32, tw.max(1), th.max(1));
+                    canvas.set_draw_color(Color::RGB(self.outside[0], self.outside[1], self.outside[2]));
+                    canvas.clear();
+                    // a texture of the frame, scaled by the renderer
+                    if let Ok(texture) = creator.create_texture_from_surface(&image) {
+                        let _ = canvas.copy(&texture, None, target);
+                    }
+                    view(&mut self.view, target);
+                    if let Some((corner, fps, status)) = &overlay {
+                        let size = |i: &Surface| (i.width() as i32, i.height() as i32);
+                        let (at, status_at) = overlay_places(*corner, (ww as i32, wh as i32), size(fps), status.as_ref().map(|s| size(s)));
+                        if let Ok(texture) = creator.create_texture_from_surface(fps.as_ref()) {
+                            let _ = canvas.copy(&texture, None, at);
+                        }
+                        if let (Some(status), Some(at)) = (status, status_at) {
+                            if let Ok(texture) = creator.create_texture_from_surface(status.as_ref()) {
+                                let _ = canvas.copy(&texture, None, at);
+                            }
+                        }
+                    }
+                    if let Some(menu) = &mut self.menu {
+                        menu.draw_overlay_gpu(canvas, creator);
+                    }
+                    canvas.present();
                 }
             }
-            if let Some(menu) = &mut self.menu {
-                menu.draw_overlay(&mut window_surface);
-            }
-            let _ = window_surface.update_window();
             if let Some(menu) = &mut self.menu {
                 menu.redraw(&self.pump);
             }
@@ -956,7 +1061,7 @@ mod window {
     pub struct Display;
 
     impl Display {
-        pub fn new(_title: &str, _scale: u32, _output: &OutputConfig, _size: (u16, u16)) -> Result<Self, String> {
+        pub fn new(_title: &str, _scale: u32, _output: &OutputConfig, _size: (u16, u16), _render: Render) -> Result<Self, String> {
             Ok(Self)
         }
 

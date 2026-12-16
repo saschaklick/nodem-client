@@ -69,6 +69,9 @@ OPTIONS:
                         random (a random one from 1024 up, 10 tries) [default: no port is opened]
       --bind <ADDRESS>  IP address the port listens on, instead of the \"bind\" of the configuration:
                         0.0.0.0 for all interfaces (the interface has no login!) [default: 127.0.0.1]
+      --render <MODE>   how windows are drawn, instead of the \"render\" of the configuration: gpu (on a
+                        renderer: the GPU scales when there is one, SDL's software renderer when not)
+                        or cpu (on the surface of the window) [default: gpu]
       --no-socket       do not open the local control socket (--attach needs it), instead of
                         \"socket=0\" in the configuration [default: it is open]
   -s, --scale <N>       window pixels per nodem pixel [default: 5]
@@ -109,6 +112,7 @@ struct Args {
     port: Option<transport::Port>,
     bind: Option<std::net::IpAddr>,
     no_socket: bool,
+    render: Option<config::Render>,
     scale: u32,
     screen: Option<u32>,
     menu: Option<config::MenuDriver>,
@@ -139,6 +143,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         port: None,
         bind: None,
         no_socket: false,
+        render: None,
         scale: 5,
         screen: None,
         menu: None,
@@ -189,6 +194,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "-a" | "--attach" => args.attach = Some(iter.next_if(|next| !next.starts_with('-'))),
             "-c" | "--command" => args.commands.push(value("--command")?),
             "-i" | "--interactive" => args.interactive = true,
+            "--render" => args.render = Some(config::Render::parse(&value("--render")?).ok_or("--render is gpu or cpu")?),
             "--no-socket" => args.no_socket = true,
             "--detached" => args.detached = true,
             "--log" => args.log = value("--log")?.parse().map_err(|_| "unknown log level".to_string())?,
@@ -557,12 +563,12 @@ const SCREEN_RETRY: Duration = Duration::from_secs(5);
 /// none (yet): like an OLED that is not connected to the firmware, the client then runs without and tries
 /// again later.
 fn open_display(title: &str, args: &Args, output: &mut config::OutputConfig, size: (u16, u16), device: &mut Device, control: &mut ClientControl) -> Result<Display, String> {
-    let mut display = match Display::new(title, args.scale, output, size) {
+    let mut display = match Display::new(title, args.scale, output, size, args.render.unwrap_or_else(|| control.render_config())) {
         Ok(display) => display,
         // a stored output that is gone (another screen) must not keep the client from starting
         Err(e) if args.screen.is_none() && output.format() != config::OUTPUT_DEFAULT => {
             let default = config::OutputConfig::parse(config::OUTPUT_DEFAULT).expect("valid default");
-            let display = Display::new(title, args.scale, &default, size).map_err(|_| e.clone())?;
+            let display = Display::new(title, args.scale, &default, size, args.render.unwrap_or_else(|| control.render_config())).map_err(|_| e.clone())?;
             log::error!("output {}: {e}, using {}", output.format(), config::OUTPUT_DEFAULT);
             *output = default;
             display

@@ -433,6 +433,27 @@ impl Default for MenuDriver {
     }
 }
 
+/// How a window is drawn ("render"): `gpu` on a renderer (SDL uses the GPU when there is one,
+/// and its own software renderer when there is not), `cpu` on the surface of the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Render {
+    #[default]
+    Gpu,
+    Cpu,
+}
+
+pub const RENDER_KEY: &str = "render";
+
+impl Render {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gpu" => Some(Self::Gpu),
+            "cpu" => Some(Self::Cpu),
+            _ => None,
+        }
+    }
+}
+
 /// The scale of the popup windows of the menu unless one is given.
 const POPUP_SCALE: u32 = 2;
 
@@ -558,6 +579,14 @@ impl Colors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_is_gpu_or_cpu_and_gpu_by_default() {
+        assert_eq!(Render::parse("cpu"), Some(Render::Cpu));
+        assert_eq!(Render::parse(" GPU "), Some(Render::Gpu));
+        assert_eq!(Render::parse("vulkan"), None);
+        assert_eq!(Render::default(), Render::Gpu);
+    }
 
     #[cfg(feature = "peripherals")]
     #[test]

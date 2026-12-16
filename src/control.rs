@@ -164,6 +164,11 @@ impl ClientControl {
         self.store.get_i32("status") != Some(0)
     }
 
+    /// "render": gpu unless it says cpu.
+    pub fn render_config(&self) -> config::Render {
+        self.store.get_str(config::RENDER_KEY).and_then(config::Render::parse).unwrap_or_default()
+    }
+
     pub fn menu_config(&self) -> MenuDriver {
         self.store.get_str(config::MENU_KEY).and_then(MenuDriver::parse).unwrap_or_default()
     }

@@ -829,6 +829,20 @@ mod driver {
             }
         }
 
+        /// The same on a renderer: the menu is textures over what the canvas has.
+        pub fn draw_overlay_gpu(&mut self, canvas: &mut sdl2::render::Canvas<sdl2::video::Window>, creator: &sdl2::render::TextureCreator<sdl2::video::WindowContext>) {
+            if !matches!(self.backend, Backend::Overlay) {
+                return;
+            }
+            for level in &self.core.levels {
+                let Some(image) = self.renderer.image(self.core.items(level), level) else { continue };
+                if let Ok(texture) = creator.create_texture_from_surface(&image) {
+                    let (w, h) = self.core.extent(level);
+                    let _ = canvas.copy(&texture, None, Rect::new(level.pos.0, level.pos.1, w as u32, h as u32));
+                }
+            }
+        }
+
         /// For the surface driver: `fb` (the framebuffer of the nodem surface, `w` x `h`) with the
         /// menu drawn into a copy of it, so that what nodem draws is left alone.
         pub fn composite(&mut self, fb: &[u8], w: u16, h: u16) -> Option<&[u8]> {

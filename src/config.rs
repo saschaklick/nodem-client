@@ -24,7 +24,6 @@ pub fn parse_place(s: &str) -> Option<Place> {
 pub fn format_place((screen, x, y): Place) -> String {
     format!("{screen}:{x}:{y}")
 }
-pub const HUB75_KEY: &str = "hub75";
 
 pub const OUTPUT_DEFAULT: &str = "window:0";
 pub const OVERLAY_KEY: &str = "overlay";
@@ -70,7 +69,7 @@ pub struct NodemConfig {
 impl Default for NodemConfig {
     fn default() -> Self {
         let whole = Some(Mapping { x: 0, y: 0, scale_x: 1, scale_y: 1 });
-        Self { width: 128, height: 64, sdl2: whole, fb: whole, oled: whole, iled: whole, hub75: None }
+        Self { width: 128, height: 64, sdl2: whole, fb: crate::hw::FB.then_some(whole).flatten(), oled: crate::hw::OLED.then_some(whole).flatten(), iled: crate::hw::ILED.then_some(whole).flatten(), hub75: None }
     }
 }
 
@@ -88,6 +87,11 @@ fn num(s: &mut Option<&str>, sep: char, min: i64, max: i64) -> Option<i64> {
     field.parse().ok().filter(|v| (min..=max).contains(v))
 }
 
+/// A "#nodem" line without the drivers this build cannot drive.
+pub fn without_unsupported(line: &str) -> String {
+    line.split(',').filter(|entry| entry.split_once(':').is_none_or(|(driver, _)| crate::hw::supported(driver.trim()))).collect::<Vec<_>>().join(",")
+}
+
 fn parse_device(entry: &str, config: &mut NodemConfig) -> Option<()> {
     let (driver, rest) = entry.split_once(':')?;
     let mut rest = Some(rest);
@@ -98,6 +102,10 @@ fn parse_device(entry: &str, config: &mut NodemConfig) -> Option<()> {
         scale_y: num(&mut rest, ':', 1, MAX_SCALE)? as u8,
     };
     if rest.is_some() {
+        return None;
+    }
+    // an output this build cannot drive is not taken
+    if !crate::hw::supported(driver.trim()) {
         return None;
     }
     let slot = match driver.trim() {
@@ -552,18 +560,6 @@ impl Corner {
     }
 }
 
-/// There is no LED matrix on a desktop: "#hub75" only checks the geometry ("<w>:<h>[:...]") of
-/// a value and stores it, so a device's configuration can be replayed unchanged.
-pub fn hub75_valid(s: &str) -> bool {
-    let s = s.trim();
-    if s.is_empty() {
-        return true;
-    }
-    let geometry = s.split(',').next().unwrap_or("");
-    let mut fields = geometry.split(':');
-    let mut dim = || fields.next().map(str::trim).filter(|f| f.is_empty() || f.parse::<u16>().is_ok_and(|v| v > 0));
-    dim().is_some() && dim().is_some()
-}
 
 /// The colors of the output window: `<background>,<dots>`, each `#rrggbb` (or `#rgb`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -649,16 +645,34 @@ mod tests {
     }
 
     #[test]
-    fn the_nodem_line_maps_the_window_and_the_framebuffer_separately() {
-        let both = NodemConfig::parse("128:64:24,sdl2:0:0:2:2,fb:1:2:1:1").unwrap();
-        assert_eq!(both.sdl2, Some(Mapping { x: 0, y: 0, scale_x: 2, scale_y: 2 }));
-        assert_eq!(both.fb, Some(Mapping { x: 1, y: 2, scale_x: 1, scale_y: 1 }));
-        assert_eq!(both.format(), "128:64:24,sdl2:0:0:2:2,fb:1:2:1:1");
+    fn the_nodem_line_maps_the_window() {
+        let w = NodemConfig::parse("128:64:24,sdl2:0:0:2:2").unwrap();
+        assert_eq!(w.sdl2, Some(Mapping { x: 0, y: 0, scale_x: 2, scale_y: 2 }));
+        assert_eq!(w.format(), "128:64:24,sdl2:0:0:2:2");
         // "output" is the old name of "sdl2"
         let old = NodemConfig::parse("256:256:24,output:0:0:2:2").unwrap();
         assert_eq!((old.sdl2.is_some(), old.fb), (true, None));
         assert_eq!(old.format(), "256:256:24,sdl2:0:0:2:2");
         assert!(NodemConfig::parse("128:64:24,sdl2:0:0:1:1,output:0:0:1:1").is_none(), "one window at most");
+    }
+
+    /// The drivers a build cannot drive are not in the "#nodem" line, which does not take them either; the default has the ones it can.
+    #[test]
+    fn only_the_outputs_of_the_build_are_in_the_nodem_line() {
+        use crate::hw;
+        for (driver, supported) in [("fb", hw::FB), ("oled", hw::OLED), ("iled", hw::ILED), ("hub75", hw::HUB75)] {
+            let line = format!("128:64:24,sdl2:0:0:1:1,{driver}:1:2:1:1");
+            match NodemConfig::parse(&line) {
+                Some(c) => {
+                    assert!(supported, "{driver} is taken, but not driven by this build");
+                    assert_eq!(c.format(), line);
+                }
+                None => assert!(!supported, "{driver} is refused, but driven by this build"),
+            }
+            assert_eq!(NodemConfig::default().format().contains(&format!(",{driver}:")), supported && driver != "hub75", "{driver} in the default");
+            assert_eq!(without_unsupported(&line), if supported { line.clone() } else { "128:64:24,sdl2:0:0:1:1".to_string() });
+        }
+        assert!(NodemConfig::parse("128:64:24,nothing:0:0:1:1").is_none());
     }
 
     #[test]
@@ -752,6 +766,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "oled", target_os = "linux"))]
     #[test]
     fn oled_in_the_nodem_line() {
         let c = NodemConfig::parse("128:64:24,oled:0:0:1:1").unwrap();

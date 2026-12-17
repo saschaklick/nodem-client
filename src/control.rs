@@ -10,6 +10,7 @@ use nodem_rs::control::{Control, ControlMode, IControl, IControlLoader, LoaderRe
 use nodem_rs::media::Media;
 
 use crate::cloud;
+use crate::hw;
 use crate::config::{self, Colors, Corner, FbConfig, MenuDriver, NodemConfig, OutputConfig};
 use crate::oled::{OLED_DEV_DEFAULT, OLED_DEV_KEY, OLED_KEY, OledConfig, OledDevice};
 use crate::iled::{ILED_DEV_DEFAULT, ILED_DEV_KEY, ILED_KEY, IledConfig};
@@ -115,6 +116,20 @@ impl ClientControl {
 
     /// Writes the defaults of whatever has none yet, so "#cfg" / "#nvs" show what is in use.
     pub fn ensure_defaults(&mut self) {
+        // the settings of outputs this build cannot drive are not kept (a conf dir may come from another machine)
+        for (driver, keys) in hw::UNSUPPORTED_KEYS {
+            if !hw::supported(driver) {
+                for key in keys {
+                    let _ = self.store.remove(key);
+                }
+            }
+        }
+        if let Some(line) = self.store.get_str(config::NODEM_KEY).map(str::to_string) {
+            let kept = config::without_unsupported(&line);
+            if kept != line {
+                let _ = self.store.set_str(config::NODEM_KEY, &kept);
+            }
+        }
         let nodem_ok = self.store.get_str(config::NODEM_KEY).is_some_and(|v| !v.is_empty() && NodemConfig::parse(v).is_some());
         if !nodem_ok {
             let _ = self.store.set_str(config::NODEM_KEY, &NodemConfig::default_string());
@@ -133,7 +148,7 @@ impl ClientControl {
         }
         // a framebuffer used to be an output of its own ("fb:<n>", "vfb:..."): it is the "fb" entry now, with no window
         if let Some(old) = self.store.get_str(config::SDL2_KEY).map(str::to_string) {
-            let fb = old.strip_prefix("fb:").or_else(|| old.starts_with("vfb:").then_some(old.as_str())).and_then(FbConfig::parse);
+            let fb = old.strip_prefix("fb:").or_else(|| old.starts_with("vfb:").then_some(old.as_str())).and_then(FbConfig::parse).filter(|_| hw::FB);
             if let Some(fb) = fb {
                 let _ = self.store.set_str(config::FB_KEY, &fb.format());
                 let _ = self.store.set_str(config::SDL2_KEY, "off");
@@ -176,6 +191,9 @@ impl ClientControl {
 
     /// The intelligent LEDs on an SPI bus ("iled") and the SPI device they are on ("iled_dev").
     pub fn iled_config(&self) -> Option<(IledConfig, String)> {
+        if !hw::ILED {
+            return None;
+        }
         let config = self.store.get_str(ILED_KEY).filter(|v| !v.is_empty()).and_then(IledConfig::parse)?;
         let device = self.store.get_str(ILED_DEV_KEY).filter(|d| !d.is_empty()).unwrap_or(ILED_DEV_DEFAULT);
         Some((config, device.to_string()))
@@ -183,6 +201,9 @@ impl ClientControl {
 
     /// The OLED on an i2c bus ("oled") and where it is ("oled_dev"), if there is one: an empty value, or one that is no controller, is none.
     pub fn oled_config(&self) -> Option<(OledConfig, OledDevice)> {
+        if !hw::OLED {
+            return None;
+        }
         let config = OledConfig::parse(self.store.get_str(OLED_KEY)?).ok().flatten()?;
         let device = OledDevice::parse(self.store.get_str(OLED_DEV_KEY).filter(|d| !d.is_empty()).unwrap_or(OLED_DEV_DEFAULT))?;
         Some((config, device))
@@ -190,6 +211,9 @@ impl ClientControl {
 
     /// The framebuffer to write to, if there is one ("fb").
     pub fn fb_config(&self) -> Option<FbConfig> {
+        if !hw::FB {
+            return None;
+        }
         self.store.get_str(config::FB_KEY).and_then(FbConfig::parse)
     }
 
@@ -400,14 +424,23 @@ impl ClientControl {
         // whether it is mapped to the framebuffer, which one (empty for none) and the resolution of the
         // open framebuffer (empty while it is not open) and the frames per second it is shown at
         let nodem = self.nodem_config();
-        let _ = write!(res, "sdl2:{},{}x{},{:.1}\r\n", nodem.sdl2.is_some() as u8, nodem.width, nodem.height, self.fps);
+        // only the outputs this build can drive are there (see `hw`)
+        if hw::SDL2 {
+            let _ = write!(res, "sdl2:{},{}x{},{:.1}\r\n", nodem.sdl2.is_some() as u8, nodem.width, nodem.height, self.fps);
+        }
         let size = self.fb_size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
         let oled_size = self.oled_size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
         // the value of "#iled" has commas of its own, so it is the last field
         let iled_size = self.iled_size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
-        let _ = write!(res, "iled:{},{iled_size},{:.1},{}\r\n", nodem.iled.is_some() as u8, self.iled_fps, self.iled_config().map(|(c, _)| c.format()).unwrap_or_default());
-        let _ = write!(res, "oled:{},{},{oled_size},{:.1}\r\n", nodem.oled.is_some() as u8, self.oled_config().map(|(c, _)| c.format()).unwrap_or_default(), self.oled_fps);
-        let _ = write!(res, "fb:{},{},{size},{:.1}\r\n", nodem.fb.is_some() as u8, self.fb_config().map(|fb| fb.format()).unwrap_or_default(), self.fb_fps);
+        if hw::ILED {
+            let _ = write!(res, "iled:{},{iled_size},{:.1},{}\r\n", nodem.iled.is_some() as u8, self.iled_fps, self.iled_config().map(|(c, _)| c.format()).unwrap_or_default());
+        }
+        if hw::OLED {
+            let _ = write!(res, "oled:{},{},{oled_size},{:.1}\r\n", nodem.oled.is_some() as u8, self.oled_config().map(|(c, _)| c.format()).unwrap_or_default(), self.oled_fps);
+        }
+        if hw::FB {
+            let _ = write!(res, "fb:{},{},{size},{:.1}\r\n", nodem.fb.is_some() as u8, self.fb_config().map(|fb| fb.format()).unwrap_or_default(), self.fb_fps);
+        }
     }
 }
 
@@ -539,7 +572,7 @@ impl IControl for ClientControl {
             }
             // "#fb,<n>" or "#fb,vfb:<width>x<height>:<format>": the framebuffer device /dev/fb<n> (or one in
             // memory) that the image is written to as well; a bare "#fb" or "#fb,off" is none.
-            "fb" => match args.trim() {
+            "fb" if hw::FB => match args.trim() {
                 "" | "off" => {
                     ret = self.set_str(config::FB_KEY, "");
                     self.display_changed |= ret == Ret::Ok;
@@ -600,7 +633,7 @@ impl IControl for ClientControl {
             // "#oled,<protocol>:<width>:<height>:<x>:<y>[:<rotation>]": the OLED on an i2c bus, in the value of the
             // nodem-esp32 (the bus is "oled_dev"). An empty value, or a protocol that is none (`off`), is stored as
             // it is and is no OLED; a malformed value for a known protocol is refused.
-            "oled" => match OledConfig::parse(args.trim()) {
+            "oled" if hw::OLED => match OledConfig::parse(args.trim()) {
                 Ok(oled) => {
                     ret = self.set_str(OLED_KEY, &oled.map(|o| o.format()).unwrap_or_else(|| args.trim().to_string()));
                     self.display_changed |= ret == Ret::Ok;
@@ -609,7 +642,7 @@ impl IControl for ClientControl {
             },
             // "#iled,<width>:<height>:<layout>,<protocol>,<color>,<off_color>": the chain of intelligent LEDs on the
             // SPI bus of "iled_dev", in the value of the nodem-esp32; a bare "#iled" is none
-            "iled" => match args.trim() {
+            "iled" if hw::ILED => match args.trim() {
                 "" | "off" => {
                     ret = self.set_str(ILED_KEY, "");
                     self.display_changed |= ret == Ret::Ok;
@@ -622,15 +655,6 @@ impl IControl for ClientControl {
                     None => ret = Ret::MalformedValue,
                 },
             },
-            // "#hub75,<...>": no LED matrix here, the value is checked and stored only.
-            "hub75" => {
-                let value = args.trim();
-                if config::hub75_valid(value) {
-                    ret = self.set_str(config::HUB75_KEY, value);
-                } else {
-                    ret = Ret::MalformedValue;
-                }
-            }
             // "#nodem,<width>:<height>:<bits_per_pixel>[,<device>...]": the framebuffer's size
             // and how each driver shows it, a bare "#nodem" is the default.
             "nodem" => match NodemConfig::parse(args) {
@@ -641,7 +665,10 @@ impl IControl for ClientControl {
                 None => ret = Ret::MalformedValue,
             },
             "cfg" => {
-                for key in [config::SDL2_KEY, config::FB_KEY, OLED_KEY, ILED_KEY, config::MENU_KEY, config::OVERLAY_KEY, config::HUB75_KEY, config::NODEM_KEY] {
+                for key in [config::SDL2_KEY, config::FB_KEY, OLED_KEY, ILED_KEY, config::MENU_KEY, config::OVERLAY_KEY, config::NODEM_KEY] {
+                    if !hw::supported(key) {
+                        continue;
+                    }
                     let _ = write!(res, "{key}={}\r\n", self.store.get_str(key).unwrap_or(""));
                 }
             }

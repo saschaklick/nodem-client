@@ -7,6 +7,7 @@ mod control;
 mod device;
 mod display;
 mod fbdev;
+mod hw;
 #[cfg_attr(not(feature = "iled"), allow(dead_code))] // the output is only driven with the iled (or rpi) feature
 mod iled;
 #[cfg(target_os = "linux")]
@@ -104,8 +105,9 @@ OPTIONS:
   -h, --help            show this help
 
 Commands (one per line, answered with \"#<code>\" - 0 is ok): the commands of nodem-rs itself
-(page=, xml=, vm.*, info, pkg, ...) and #reset, #reg, #host, #wifi, #ping, #status, #nvs, #stat, #sdl2, #fb, #oled, #iled,
-#hub75, #nodem and #cfg as on the nodem-nrf9151. The cloud sends them over its websocket too.
+(page=, xml=, vm.*, info, pkg, ...) and #reset, #reg, #host, #wifi, #ping, #status, #nvs, #stat, #sdl2,
+#nodem and #cfg as on the nodem-nrf9151, and #fb, #oled and #iled in a build that has those outputs (the rpi feature). The cloud sends
+them over its websocket too.
 ";
 
 struct Args {
@@ -706,12 +708,6 @@ fn run(args: Args) -> Result<(), String> {
     let mut fb_config = control.fb_config();
     let mut oled_config = control.oled_config();
     let mut iled_config = control.iled_config();
-    if iled_config.is_some() && !cfg!(feature = "iled") {
-        log::warn!("iled is configured, but this build cannot drive LEDs (build with the iled or the rpi feature)");
-    }
-    if oled_config.is_some() && !cfg!(feature = "oled") {
-        log::warn!("an oled is configured, but this build cannot drive one (build with the oled or the rpi feature)");
-    }
     let mut output = match args.screen {
         Some(screen) => config::OutputConfig::fullscreen(config::Screen::Index(screen)),
         None => control.output_config(),
@@ -754,8 +750,8 @@ fn run(args: Args) -> Result<(), String> {
         }
         let want_display = !output.is_off() && display.is_none();
         let want_fb = fb_config.is_some() && fb.is_none();
-        let want_oled = cfg!(feature = "oled") && oled_config.is_some() && oled.is_none();
-        let want_iled = cfg!(feature = "iled") && iled_config.is_some() && iled.is_none();
+        let want_oled = oled_config.is_some() && oled.is_none();
+        let want_iled = iled_config.is_some() && iled.is_none();
         if (want_display || want_fb || want_oled || want_iled) && Instant::now() >= next_screen_try {
             let mut failed = false;
             if want_display {

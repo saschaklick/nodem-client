@@ -24,7 +24,10 @@ peripherals = ["vm", "dep:serde", "dep:serde_json", "dep:toml"]
 
 # The periph interrupt on the hardware of a Raspberry Pi (gpio, i2c, uart, pwm of the kernel), instead of the
 # simulated peripherals. Linux only.
-rpi = ["peripherals", "oled", "iled"]
+rpi = ["peripherals", "fb", "oled", "iled"]
+
+# The "fb" output: a framebuffer device of the machine (`/dev/fb<n>`, such as an SPI panel), or one in memory (`vfb:`) to test with.
+fb = []
 
 # The "oled" output: a monochrome OLED (SSD1306, SH1106) on an i2c bus of the machine (`/dev/i2c-<n>`, on a Raspberry Pi and any
 # other Linux board). The bus is behind a trait (`oled::Bus`), so another platform needs only its own backend.

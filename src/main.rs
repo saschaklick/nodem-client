@@ -612,8 +612,8 @@ fn open_iled(config: &(iled::IledConfig, String)) -> Result<iled::IledOutput, St
 }
 
 /// Opens the OLED the "oled" entry names.
-fn open_oled(config: &config::OledConfig) -> Result<oled::OledOutput, String> {
-    oled::OledOutput::open(config)
+fn open_oled(config: &(oled::OledConfig, oled::OledDevice)) -> Result<oled::OledOutput, String> {
+    oled::OledOutput::open(&config.0, &config.1)
 }
 
 /// Opens the framebuffer the "fb" entry names, with the colors the client keeps for it.
@@ -805,7 +805,7 @@ fn run(args: Args) -> Result<(), String> {
                     Ok(opened) => {
                         oled = Some(opened);
                         oled_missing_logged = false;
-                        log::info!("oled available: {}", config.format());
+                        log::info!("oled available: {}", config.0.format());
                         next_frame = Instant::now();
                     }
                     Err(e) => {

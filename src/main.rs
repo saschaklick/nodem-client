@@ -968,6 +968,7 @@ fn run(args: Args) -> Result<(), String> {
                 fps_since = Instant::now();
             }
         }
+        control.fb_size = fb.as_ref().map(|f| (f.format.width, f.format.height));
         if let Some(fb) = fb.as_mut().filter(|_| frame_due) {
             let (frame, width, height) = device.frame();
             fb.present(frame, width, height, nodem.fb, frames / 3);

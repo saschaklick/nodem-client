@@ -146,14 +146,7 @@ impl ClientControl {
                 let _ = self.store.set_str(config::NODEM_KEY, &parsed.format());
             }
         }
-        // a framebuffer used to be an output of its own ("fb:<n>", "vfb:..."): it is the "fb" entry now, with no window
-        if let Some(old) = self.store.get_str(config::SDL2_KEY).map(str::to_string) {
-            let fb = old.strip_prefix("fb:").or_else(|| old.starts_with("vfb:").then_some(old.as_str())).and_then(FbConfig::parse).filter(|_| hw::FB);
-            if let Some(fb) = fb {
-                let _ = self.store.set_str(config::FB_KEY, &fb.format());
-                let _ = self.store.set_str(config::SDL2_KEY, "off");
-            }
-        }
+        // "#sdl2" is the window: a value that is a framebuffer ("fb:<n>", "vfb:...") is none of its kinds, and is the default again
         let output_ok = self.store.get_str(config::SDL2_KEY).is_some_and(|v| OutputConfig::parse(v).is_some());
         if !output_ok {
             let _ = self.store.set_str(config::SDL2_KEY, config::OUTPUT_DEFAULT);
@@ -211,10 +204,14 @@ impl ClientControl {
 
     /// The framebuffer to write to, if there is one ("fb").
     pub fn fb_config(&self) -> Option<FbConfig> {
-        if !hw::FB {
-            return None;
+        let fb = self.store.get_str(config::FB_KEY).and_then(FbConfig::parse)?;
+        match fb {
+            // no device here: a virtual framebuffer in a window stands in for it
+            FbConfig::Device(_) if !hw::FB_DEVICE => hw::FB_VIRTUAL.then_some(FbConfig::Virtual(config::VirtualFb::STAND_IN)),
+            // memory nobody sees is no output
+            FbConfig::Virtual(_) if !hw::FB_VIRTUAL => None,
+            fb => Some(fb),
         }
-        self.store.get_str(config::FB_KEY).and_then(FbConfig::parse)
     }
 
     /// The color of the window outside of what the surface is drawn on.
@@ -438,7 +435,8 @@ impl ClientControl {
         if hw::OLED {
             let _ = write!(res, "oled:{},{},{oled_size},{:.1}\r\n", nodem.oled.is_some() as u8, self.oled_config().map(|(c, _)| c.format()).unwrap_or_default(), self.oled_fps);
         }
-        if hw::FB {
+        // a build without framebuffer devices has the line only while it is given a virtual one
+        if hw::FB_DEVICE || self.fb_config().is_some() {
             let _ = write!(res, "fb:{},{},{size},{:.1}\r\n", nodem.fb.is_some() as u8, self.fb_config().map(|fb| fb.format()).unwrap_or_default(), self.fb_fps);
         }
     }
@@ -577,7 +575,7 @@ impl IControl for ClientControl {
                     ret = self.set_str(config::FB_KEY, "");
                     self.display_changed |= ret == Ret::Ok;
                 }
-                value => match FbConfig::parse(value) {
+                value => match FbConfig::parse(value).filter(|fb| hw::FB_VIRTUAL || fb.virtual_fb().is_none()) {
                     Some(fb) => {
                         ret = self.set_str(config::FB_KEY, &fb.format());
                         self.display_changed |= ret == Ret::Ok;

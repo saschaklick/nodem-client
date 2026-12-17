@@ -307,6 +307,11 @@ pub struct VirtualFb {
     pub kind: PixelKind,
 }
 
+impl VirtualFb {
+    /// What a device number is rerouted to where there are no devices: a small SPI panel (480x320, 16 bits).
+    pub const STAND_IN: Self = Self { width: 480, height: 320, kind: PixelKind::Rgb565 };
+}
+
 /// What a value of "#sdl2" says besides the kind and the screen.
 struct Given {
     size: bool,

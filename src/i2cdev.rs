@@ -1,5 +1,5 @@
-//! The i2c buses of a Raspberry Pi through `/dev/i2c-<bus>` (the `i2c-dev` of the kernel): the bus number is
-//! the port a program addresses it by. The speed of the bus is not up to a program here: the kernel sets it
+//! The i2c buses of a Linux machine through `/dev/i2c-<bus>` (the `i2c-dev` of the kernel, on a Raspberry Pi and
+//! on any other board that has i2c): the bus number is the port a program addresses it by. The speed of the bus is not up to a program here: the kernel sets it
 //! (`dtparam=i2c_arm_baudrate=` in config.txt), `i2c_setup` only opens the bus.
 
 use std::fs::{File, OpenOptions};
@@ -39,7 +39,12 @@ pub struct Bus {
 
 impl Bus {
     pub fn open(number: i32) -> std::io::Result<Self> {
-        Ok(Self { file: OpenOptions::new().read(true).write(true).open(format!("/dev/i2c-{number}"))? })
+        Self::open_path(format!("/dev/i2c-{number}"))
+    }
+
+    /// An i2c-dev node by its path.
+    pub fn open_path(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        Ok(Self { file: OpenOptions::new().read(true).write(true).open(path)? })
     }
 
     /// `write` is sent, then `read` bytes are read after a repeated start: the bytes read, or the errno.

@@ -12,7 +12,6 @@
 //! (tty device) and `pwm<pin>` (`<chip>:<channel>`).
 
 mod gpio;
-mod i2c;
 mod pwm;
 mod uart;
 
@@ -21,6 +20,7 @@ use std::path::PathBuf;
 
 use nodem_rs::virtmach::VMAtom;
 
+use crate::i2cdev as i2c;
 use crate::int_periph::{Hw, unsigned};
 
 /// What `uart_write_available` says at most.

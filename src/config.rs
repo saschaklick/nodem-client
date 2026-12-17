@@ -54,7 +54,7 @@ pub struct Mapping {
 }
 
 /// "<width>:<height>:<bits_per_pixel>[,<driver>:<x>:<y>:<scale_x>:<scale_y>...]"; the drivers are
-/// "sdl2" (the window), "fb" (the framebuffer) and "hub75". One that is not mapped shows the animated dotted
+/// "sdl2" (the window), "fb" (the framebuffer), "oled" (the OLED on i2c), "iled" (the LEDs on SPI) and "hub75". One that is not mapped shows the animated dotted
 /// border instead of the framebuffer ("output" is the old name of "sdl2" and still read).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NodemConfig {
@@ -62,13 +62,15 @@ pub struct NodemConfig {
     pub height: u16,
     pub sdl2: Option<Mapping>,
     pub fb: Option<Mapping>,
+    pub oled: Option<Mapping>,
+    pub iled: Option<Mapping>,
     pub hub75: Option<Mapping>,
 }
 
 impl Default for NodemConfig {
     fn default() -> Self {
         let whole = Some(Mapping { x: 0, y: 0, scale_x: 1, scale_y: 1 });
-        Self { width: 128, height: 64, sdl2: whole, fb: whole, hub75: None }
+        Self { width: 128, height: 64, sdl2: whole, fb: whole, oled: whole, iled: whole, hub75: None }
     }
 }
 
@@ -101,6 +103,8 @@ fn parse_device(entry: &str, config: &mut NodemConfig) -> Option<()> {
     let slot = match driver.trim() {
         "sdl2" | "output" => &mut config.sdl2,
         "fb" => &mut config.fb,
+        "oled" => &mut config.oled,
+        "iled" => &mut config.iled,
         "hub75" => &mut config.hub75,
         _ => return None,
     };
@@ -127,7 +131,7 @@ impl NodemConfig {
         if geometry.is_some() || width * height > MAX_PIXELS {
             return None;
         }
-        let mut config = Self { width: width as u16, height: height as u16, sdl2: None, fb: None, hub75: None };
+        let mut config = Self { width: width as u16, height: height as u16, sdl2: None, fb: None, oled: None, iled: None, hub75: None };
         for entry in entries {
             let entry = entry.trim();
             if !entry.is_empty() {
@@ -143,7 +147,7 @@ impl NodemConfig {
 
     pub fn format(&self) -> String {
         let mut out = format!("{}:{}:{}", self.width, self.height, Color::BITS_PER_PIXEL);
-        for (driver, mapping) in [("sdl2", &self.sdl2), ("fb", &self.fb), ("hub75", &self.hub75)] {
+        for (driver, mapping) in [("sdl2", &self.sdl2), ("fb", &self.fb), ("oled", &self.oled), ("iled", &self.iled), ("hub75", &self.hub75)] {
             if let Some(m) = mapping {
                 out += &format!(",{driver}:{}:{}:{}:{}", m.x, m.y, m.scale_x, m.scale_y);
             }
@@ -256,6 +260,90 @@ impl FbConfig {
 }
 
 pub const FB_KEY: &str = "fb";
+
+/// The OLED on an i2c bus, "oled" / "#oled": `<bus>:<address>[:<width>x<height>[:<controller>]]`.
+/// - `<bus>`: a bus number (`1` is `/dev/i2c-1`), or the path of an i2c device node.
+/// - `<address>`: the 7 bit address of the display, `0x3c` (the usual one) or `0x3d`; decimal works too.
+/// - `<width>x<height>`: the pixels of the panel, 128x64 if left out. The height is a multiple of 8, up to 64.
+/// - `<controller>`: `ssd1306` (the default) or `sh1106`.
+///
+/// It shows what the "oled" entry of "#nodem" maps onto it (the animated dotted border without one), in two
+/// colors: a pixel is lit when it is light enough.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OledConfig {
+    pub bus: OledBus,
+    pub address: u8,
+    pub width: u16,
+    pub height: u16,
+    pub controller: OledController,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum OledBus {
+    Number(u32),
+    Path(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OledController {
+    Ssd1306,
+    Sh1106,
+}
+
+pub const OLED_KEY: &str = "oled";
+pub const OLED_MAX_WIDTH: u16 = 128;
+pub const OLED_MAX_HEIGHT: u16 = 64;
+
+impl OledController {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ssd1306 => "ssd1306",
+            Self::Sh1106 => "sh1106",
+        }
+    }
+}
+
+impl OledConfig {
+    /// `None`: malformed.
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut parts = s.trim().split(':');
+        let bus = parts.next()?.trim();
+        let bus = if bus.starts_with('/') { OledBus::Path(bus.to_string()) } else { OledBus::Number(bus.parse().ok()?) };
+        let address = parts.next()?.trim();
+        let address = match address.strip_prefix("0x") {
+            Some(hex) => u8::from_str_radix(hex, 16).ok()?,
+            None => address.parse().ok()?,
+        };
+        if !(0x08..=0x77).contains(&address) {
+            return None;
+        }
+        let (mut width, mut height) = (OLED_MAX_WIDTH, OLED_MAX_HEIGHT);
+        let mut controller = OledController::Ssd1306;
+        if let Some(size) = parts.next() {
+            let (w, h) = size.trim().split_once('x')?;
+            (width, height) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+            if !(1..=OLED_MAX_WIDTH).contains(&width) || !(8..=OLED_MAX_HEIGHT).contains(&height) || height % 8 != 0 {
+                return None;
+            }
+        }
+        if let Some(name) = parts.next() {
+            controller = match name.trim() {
+                "ssd1306" => OledController::Ssd1306,
+                "sh1106" => OledController::Sh1106,
+                _ => return None,
+            };
+        }
+        parts.next().is_none().then_some(Self { bus, address, width, height, controller })
+    }
+
+    pub fn format(&self) -> String {
+        let bus = match &self.bus {
+            OledBus::Number(n) => n.to_string(),
+            OledBus::Path(p) => p.clone(),
+        };
+        format!("{bus}:{:#04x}:{}x{}:{}", self.address, self.width, self.height, self.controller.name())
+    }
+}
 
 /// The pixel formats of a framebuffer, named as the kernel's by where the colors are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -746,5 +834,26 @@ mod tests {
         for corner in [None, Some(Corner::TopLeft), Some(Corner::TopRight), Some(Corner::BottomLeft), Some(Corner::BottomRight)] {
             assert_eq!(Corner::parse_setting(Corner::format_setting(corner)), Some(corner));
         }
+    }
+
+    #[test]
+    fn oled_config() {
+        let c = OledConfig::parse("1:0x3c").unwrap();
+        assert_eq!((c.bus.clone(), c.address, c.width, c.height, c.controller), (OledBus::Number(1), 0x3c, 128, 64, OledController::Ssd1306));
+        assert_eq!(c.format(), "1:0x3c:128x64:ssd1306");
+        let c = OledConfig::parse("/dev/i2c-3:61:128x32:sh1106").unwrap();
+        assert_eq!((c.bus.clone(), c.address, c.height, c.controller), (OledBus::Path("/dev/i2c-3".into()), 61, 32, OledController::Sh1106));
+        assert_eq!(OledConfig::parse(&c.format()), Some(c));
+        for bad in ["", "1", "x:0x3c", "1:0x80", "1:0x3c:129x64", "1:0x3c:128x60", "1:0x3c:128x72", "1:0x3c:128x64:st7789", "1:0x3c:128x64:sh1106:1"] {
+            assert!(OledConfig::parse(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn oled_in_the_nodem_line() {
+        let c = NodemConfig::parse("128:64:24,oled:0:0:1:1").unwrap();
+        assert!(c.oled.is_some() && c.sdl2.is_none() && c.fb.is_none());
+        assert_eq!(c.format(), "128:64:24,oled:0:0:1:1");
+        assert!(NodemConfig::parse("128:64:24,oled:0:0:1:1,oled:0:0:1:1").is_none());
     }
 }

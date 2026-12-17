@@ -7,6 +7,16 @@ mod control;
 mod device;
 mod display;
 mod fbdev;
+#[cfg_attr(not(feature = "iled"), allow(dead_code))] // the output is only driven with the iled (or rpi) feature
+mod iled;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // only the iled output (and its tests) uses it
+mod spidev;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // the periph interrupt of the rpi feature uses the rest of it
+mod i2cdev;
+#[cfg_attr(not(feature = "oled"), allow(dead_code))] // the output is only driven with the oled (or rpi) feature
+mod oled;
 mod menu;
 #[cfg(feature = "sdl2")]
 mod overlay;
@@ -94,7 +104,7 @@ OPTIONS:
   -h, --help            show this help
 
 Commands (one per line, answered with \"#<code>\" - 0 is ok): the commands of nodem-rs itself
-(page=, xml=, vm.*, info, pkg, ...) and #reset, #reg, #host, #wifi, #ping, #status, #nvs, #stat, #sdl2, #fb,
+(page=, xml=, vm.*, info, pkg, ...) and #reset, #reg, #host, #wifi, #ping, #status, #nvs, #stat, #sdl2, #fb, #oled, #iled,
 #hub75, #nodem and #cfg as on the nodem-nrf9151. The cloud sends them over its websocket too.
 ";
 
@@ -596,6 +606,16 @@ fn open_display(title: &str, args: &Args, output: &mut config::OutputConfig, siz
     Ok(display)
 }
 
+/// Opens the LEDs the "iled" entry names.
+fn open_iled(config: &(iled::IledConfig, String)) -> Result<iled::IledOutput, String> {
+    iled::IledOutput::open(&config.0, &config.1)
+}
+
+/// Opens the OLED the "oled" entry names.
+fn open_oled(config: &config::OledConfig) -> Result<oled::OledOutput, String> {
+    oled::OledOutput::open(config)
+}
+
 /// Opens the framebuffer the "fb" entry names, with the colors the client keeps for it.
 fn open_fb(output: &config::FbConfig, control: &ClientControl) -> Result<fbdev::FbOutput, String> {
     let mut fb = fbdev::FbOutput::open(output)?;
@@ -684,6 +704,14 @@ fn run(args: Args) -> Result<(), String> {
 
     // the framebuffer is the "fb" entry, and is there besides the window (or when the output is off)
     let mut fb_config = control.fb_config();
+    let mut oled_config = control.oled_config();
+    let mut iled_config = control.iled_config();
+    if iled_config.is_some() && !cfg!(feature = "iled") {
+        log::warn!("iled is configured, but this build cannot drive LEDs (build with the iled or the rpi feature)");
+    }
+    if oled_config.is_some() && !cfg!(feature = "oled") {
+        log::warn!("an oled is configured, but this build cannot drive one (build with the oled or the rpi feature)");
+    }
     let mut output = match args.screen {
         Some(screen) => config::OutputConfig::fullscreen(config::Screen::Index(screen)),
         None => control.output_config(),
@@ -698,6 +726,12 @@ fn run(args: Args) -> Result<(), String> {
     let mut display: Option<Display> = None;
     // the framebuffer of the "fb" entry: it works with or without the window
     let mut fb: Option<fbdev::FbOutput> = None;
+    // the OLED of the "oled" entry, on an i2c bus (the oled and rpi features)
+    let mut oled: Option<oled::OledOutput> = None;
+    let mut oled_missing_logged = false;
+    // the LEDs of the "iled" entry, on an SPI bus (the iled and rpi features)
+    let mut iled: Option<iled::IledOutput> = None;
+    let mut iled_missing_logged = false;
     let mut next_screen_try = Instant::now();
     let mut screen_missing_logged = false;
     let mut fb_missing_logged = false;
@@ -709,6 +743,8 @@ fn run(args: Args) -> Result<(), String> {
     // the frame rate for "#stat": frames since `fps_since`
     let mut fps_frames = 0u32;
     let mut fb_fps_frames = 0u32;
+    let mut oled_fps_frames = 0u32;
+    let mut iled_fps_frames = 0u32;
     let mut fps_since = Instant::now();
     let mut next_ui = Instant::now();
     loop {
@@ -718,7 +754,9 @@ fn run(args: Args) -> Result<(), String> {
         }
         let want_display = !output.is_off() && display.is_none();
         let want_fb = fb_config.is_some() && fb.is_none();
-        if (want_display || want_fb) && Instant::now() >= next_screen_try {
+        let want_oled = cfg!(feature = "oled") && oled_config.is_some() && oled.is_none();
+        let want_iled = cfg!(feature = "iled") && iled_config.is_some() && iled.is_none();
+        if (want_display || want_fb || want_oled || want_iled) && Instant::now() >= next_screen_try {
             let mut failed = false;
             if want_display {
                 // the events of SDL are one window's: the output's window takes them from a framebuffer window
@@ -758,6 +796,44 @@ fn run(args: Args) -> Result<(), String> {
                             fb_missing_logged = true;
                         } else {
                             log::debug!("still no framebuffer: {e}");
+                        }
+                    }
+                }
+            }
+            if let (true, Some(config)) = (want_oled, &oled_config) {
+                match open_oled(config) {
+                    Ok(opened) => {
+                        oled = Some(opened);
+                        oled_missing_logged = false;
+                        log::info!("oled available: {}", config.format());
+                        next_frame = Instant::now();
+                    }
+                    Err(e) => {
+                        failed = true;
+                        if !oled_missing_logged {
+                            log::warn!("no oled ({e}); running without, looking again every {} s", SCREEN_RETRY.as_secs());
+                            oled_missing_logged = true;
+                        } else {
+                            log::debug!("still no oled: {e}");
+                        }
+                    }
+                }
+            }
+            if let (true, Some(config)) = (want_iled, &iled_config) {
+                match open_iled(config) {
+                    Ok(opened) => {
+                        iled = Some(opened);
+                        iled_missing_logged = false;
+                        log::info!("iled available: {}", config.0.format());
+                        next_frame = Instant::now();
+                    }
+                    Err(e) => {
+                        failed = true;
+                        if !iled_missing_logged {
+                            log::warn!("no iled ({e}); running without, looking again every {} s", SCREEN_RETRY.as_secs());
+                            iled_missing_logged = true;
+                        } else {
+                            log::debug!("still no iled: {e}");
                         }
                     }
                 }
@@ -902,6 +978,22 @@ fn run(args: Args) -> Result<(), String> {
                 next_screen_try = Instant::now();
                 fb_missing_logged = false;
             }
+            // another OLED, or none: the old one is switched off, the new one opened
+            let wanted = control.oled_config();
+            if wanted != oled_config {
+                oled_config = wanted;
+                oled = None;
+                next_screen_try = Instant::now();
+                oled_missing_logged = false;
+            }
+            // other LEDs, or none: the old ones are switched off, the new ones opened
+            let wanted = control.iled_config();
+            if wanted != iled_config {
+                iled_config = wanted;
+                iled = None;
+                next_screen_try = Instant::now();
+                iled_missing_logged = false;
+            }
         }
 
         if let Some(display) = display.as_mut() {
@@ -968,14 +1060,43 @@ fn run(args: Args) -> Result<(), String> {
                 control.fb_fps = fb_fps_frames as f32 / since.as_secs_f32();
                 fps_frames = 0;
                 fb_fps_frames = 0;
+                control.oled_fps = oled_fps_frames as f32 / since.as_secs_f32();
+                oled_fps_frames = 0;
+                control.iled_fps = iled_fps_frames as f32 / since.as_secs_f32();
+                iled_fps_frames = 0;
                 fps_since = Instant::now();
             }
         }
+        control.oled_size = oled.as_ref().map(|o| o.size());
+        control.iled_size = iled.as_ref().map(|o| o.size());
         control.fb_size = fb.as_ref().map(|f| (f.format.width, f.format.height));
         if let Some(fb) = fb.as_mut().filter(|_| frame_due) {
             let (frame, width, height) = device.frame();
             fb.present(frame, width, height, nodem.fb, frames / 3);
             fb_fps_frames += 1;
+        }
+        if let Some(output) = oled.as_mut().filter(|_| frame_due) {
+            let (frame, width, height) = device.frame();
+            match output.present(frame, width, height, nodem.oled, frames / 3) {
+                Ok(sent) => oled_fps_frames += sent as u32,
+                Err(e) => {
+                    // the panel does not answer: it is looked for again after a while
+                    log::warn!("oled: {e}; opening it again in {} s", SCREEN_RETRY.as_secs());
+                    oled = None;
+                    next_screen_try = Instant::now() + SCREEN_RETRY;
+                }
+            }
+        }
+        if let Some(output) = iled.as_mut().filter(|_| frame_due) {
+            let (frame, width, height) = device.frame();
+            match output.present(frame, width, height, nodem.iled, frames / 3) {
+                Ok(sent) => iled_fps_frames += sent as u32,
+                Err(e) => {
+                    log::warn!("iled: {e}; opening it again in {} s", SCREEN_RETRY.as_secs());
+                    iled = None;
+                    next_screen_try = Instant::now() + SCREEN_RETRY;
+                }
+            }
         }
         // the window follows the frames; it is drawn without one only for what is not up to nodem
         // (uncovered, a menu): not more often than 60 times a second

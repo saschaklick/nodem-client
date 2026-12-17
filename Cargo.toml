@@ -24,7 +24,15 @@ peripherals = ["vm", "dep:serde", "dep:serde_json", "dep:toml"]
 
 # The periph interrupt on the hardware of a Raspberry Pi (gpio, i2c, uart, pwm of the kernel), instead of the
 # simulated peripherals. Linux only.
-rpi = ["peripherals"]
+rpi = ["peripherals", "oled", "iled"]
+
+# The "oled" output: a monochrome OLED (SSD1306, SH1106) on an i2c bus of the machine (`/dev/i2c-<n>`, on a Raspberry Pi and any
+# other Linux board). The bus is behind a trait (`oled::Bus`), so another platform needs only its own backend.
+oled = []
+
+# The "iled" output: a chain or matrix of intelligent LEDs (WS2812 and relatives) on an SPI bus of the machine (`/dev/spidev<n>.<m>`, the
+# MOSI line is the data line), driven with the timing and in the value of "#iled" of the nodem-esp32. On a Raspberry Pi: SPI1.
+iled = []
 
 [dependencies]
 crossterm = "0.29.0"

@@ -708,6 +708,7 @@ fn run(args: Args) -> Result<(), String> {
     let mut frames = 0u32;
     // the frame rate for "#stat": frames since `fps_since`
     let mut fps_frames = 0u32;
+    let mut fb_fps_frames = 0u32;
     let mut fps_since = Instant::now();
     let mut next_ui = Instant::now();
     loop {
@@ -964,7 +965,9 @@ fn run(args: Args) -> Result<(), String> {
             let since = fps_since.elapsed();
             if since >= Duration::from_millis(500) {
                 control.fps = fps_frames as f32 / since.as_secs_f32();
+                control.fb_fps = fb_fps_frames as f32 / since.as_secs_f32();
                 fps_frames = 0;
+                fb_fps_frames = 0;
                 fps_since = Instant::now();
             }
         }
@@ -972,6 +975,7 @@ fn run(args: Args) -> Result<(), String> {
         if let Some(fb) = fb.as_mut().filter(|_| frame_due) {
             let (frame, width, height) = device.frame();
             fb.present(frame, width, height, nodem.fb, frames / 3);
+            fb_fps_frames += 1;
         }
         // the window follows the frames; it is drawn without one only for what is not up to nodem
         // (uncovered, a menu): not more often than 60 times a second

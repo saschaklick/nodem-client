@@ -56,6 +56,8 @@ pub struct ClientControl {
     /// Frames per second the client runs at (over the last half second or so); set by the main loop.
     pub fps: f32,
     /// Size of the framebuffer that is open (its own resolution, not the nodem buffer's); set by the main loop.
+    /// Frames per second shown on the framebuffer (0 while none is open); set by the main loop.
+    pub fb_fps: f32,
     pub fb_size: Option<(u16, u16)>,
     /// There is a `peripherals.json`; set by the device when it boots.
     #[cfg(feature = "peripherals")]
@@ -85,6 +87,7 @@ impl ClientControl {
             control_state: ControlState::default(),
             fps: 0.0,
             fb_size: None,
+            fb_fps: 0.0,
             #[cfg(feature = "peripherals")]
             has_peripherals: false,
             #[cfg(feature = "peripherals")]
@@ -367,13 +370,13 @@ impl ClientControl {
         );
 
         // "sdl2:<on>,<width>x<height>,<fps>": whether the framebuffer is mapped to the window, its
-        // size, and the frames per second it runs at (0 until measured); "fb:<on>,<framebuffer>,<width>x<height>":
+        // size, and the frames per second it runs at (0 until measured); "fb:<on>,<framebuffer>,<width>x<height>,<fps>":
         // whether it is mapped to the framebuffer, which one (empty for none) and the resolution of the
-        // open framebuffer (empty while it is not open)
+        // open framebuffer (empty while it is not open) and the frames per second it is shown at
         let nodem = self.nodem_config();
         let _ = write!(res, "sdl2:{},{}x{},{:.1}\r\n", nodem.sdl2.is_some() as u8, nodem.width, nodem.height, self.fps);
         let size = self.fb_size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
-        let _ = write!(res, "fb:{},{},{size}\r\n", nodem.fb.is_some() as u8, self.fb_config().map(|fb| fb.format()).unwrap_or_default());
+        let _ = write!(res, "fb:{},{},{size},{:.1}\r\n", nodem.fb.is_some() as u8, self.fb_config().map(|fb| fb.format()).unwrap_or_default(), self.fb_fps);
     }
 }
 

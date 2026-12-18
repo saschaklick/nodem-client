@@ -663,12 +663,12 @@ impl IControl for ClientControl {
                 None => ret = Ret::MalformedValue,
             },
             "cfg" => {
-                for key in [config::SDL2_KEY, config::FB_KEY, OLED_KEY, ILED_KEY, config::MENU_KEY, config::OVERLAY_KEY, config::NODEM_KEY] {
+                // "<key>=<value>" in the order the cloud expects; "menu" and "overlay" are only of this client
+                for key in [config::NODEM_KEY, OLED_KEY, ILED_KEY, "hub75", config::SDL2_KEY, config::FB_KEY] {
                     if !hw::supported(key) {
                         continue;
                     }
-                    // "<key>,<value>": csv; a value with commas of its own (such as "#nodem") is more fields
-                    let _ = write!(res, "{key},{}\r\n", self.store.get_str(key).unwrap_or(""));
+                    let _ = write!(res, "{key}={}\r\n", self.store.get_str(key).unwrap_or(""));
                 }
             }
             _ => ret = Ret::Error,

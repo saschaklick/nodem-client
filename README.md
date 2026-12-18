@@ -61,7 +61,7 @@ each answered with `#<code>` (0 ok, 1 error, 2 malformed value):
 | `#output,screen:<screen>[:<w>:<h>]` | show it full screen on a screen. With `<w>:<h>` (both over 0) the screen is switched to the display mode of that resolution: the mode with exactly that size, the highest refresh rate, and among those the desktop's pixel format (else the lowest format value); a screen with no such mode stays in its desktop mode. Without them it keeps its desktop mode |
 | `#nodem,<w>:<h>:<bpp>[,output:<x>:<y>:<sx>:<sy>]` | framebuffer size, applied live (the buffer is allocated again to fit, up to 8192 per side / 32M pixels); bpp is the build's. `output` maps the framebuffer onto the window like the `oled` of the firmware did (shifted by x, y, every pixel scaled sx x sy); without it the window shows an animated dotted border only. A `hub75` entry stays locked to nodem's internal resolution (128x64 pixels at most) and is only stored |
 | `#hub75,...` | geometry is checked and stored only (no LED matrix) |
-| `#cfg` | one csv line `<key>,<value>` for each of `sdl2`, `fb`, `oled`, `iled`, `menu`, `overlay` and `nodem` (the ones this build has) (a value with commas of its own, such as `nodem`, is several fields) |
+| `#cfg` | one `<key>=<value>` line for each of `nodem`, `oled`, `iled`, `hub75`, `sdl2` and `fb` (the ones this build has), in the order the cloud expects; the values are as stored, commas and all |
 
 `pkg` uploads (also the ones the cloud pushes) are stored in the instance's `pkg.bin` and loaded at once and at every start; `ota` is rejected.
 

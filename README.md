@@ -49,6 +49,7 @@ each answered with `#<code>` (0 ok, 1 error, 2 malformed value):
 | command | |
 |---|---|
 | `#reset` | restart the runtime (the reply is sent first) |
+| `#debugger` | opens the window of the vm debugger (the menu entry Debugger does the same): the dashboard of virtmach (state, registers, memory, next instructions) drawn with nodem into a buffer of its own, like the menu, and buttons for RUN/PAUSE (Space), STEP one instruction (S, while paused), HALT = run to the next halt (H) and RESET (R). Closing the window (or Escape) lets the program run on. Needs the `vm` and `sdl2` features |
 | `#quit` | stop the client (the reply is sent first). Only from the local interfaces (socket, TCP, stdin); the cloud gets `#1` |
 | `#reg,<code>,<name>` / `#host[,<host>]` / `#ping[,<s>]` / `#status[,0\|1]` | stored as on the device; there is no cloud connection |
 | `#nvs` | list the stored `key=value` pairs |

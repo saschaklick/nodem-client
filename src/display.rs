@@ -403,6 +403,9 @@ mod window {
         /// The window of the simulated peripherals, while it is open, and what it shows.
         #[cfg(feature = "peripherals")]
         peripherals_view: Option<crate::peripherals_view::PeripheralsView>,
+        /// The window of the vm debugger.
+        #[cfg(feature = "vm")]
+        debugger_view: Option<crate::debug_view::DebugView>,
         #[cfg(feature = "peripherals")]
         peripherals: Option<crate::int_periph::Shared>,
         /// Where the window of the peripherals goes, and was left.
@@ -463,7 +466,7 @@ mod window {
             let pump = sdl.event_pump()?;
             let move_cursor = Cursor::from_system(SystemCursor::SizeAll).ok();
             let arrow_cursor = Cursor::from_system(SystemCursor::Arrow).ok();
-            Ok(Self { target, render, title: title.to_string(), colors: Colors::default(), #[cfg(feature = "peripherals")] peripherals_view: None, #[cfg(feature = "peripherals")] peripherals: None, #[cfg(feature = "peripherals")] peripherals_place: None, outside: [16, 16, 16], drag: None, menu: None, menu_driver: MenuDriver::default(), overlay: None, fps_frames: 0, fps_since: Instant::now(), fps: None, online: "offl", text: None, shown: Shown { stale: true, ..Shown::default() }, scratch: Scratch::default(), info: Info::default(), status: true, view: None, picked: None, focus_lost: None, cursor_hide_at: None, moved: None, quiet_until: Instant::now() + SETTLE, move_cursor, arrow_cursor, pump, video, scale, output: output.clone(), size, image: Vec::new(), sdl })
+            Ok(Self { target, render, title: title.to_string(), colors: Colors::default(), #[cfg(feature = "peripherals")] peripherals_view: None, #[cfg(feature = "vm")] debugger_view: None, #[cfg(feature = "peripherals")] peripherals: None, #[cfg(feature = "peripherals")] peripherals_place: None, outside: [16, 16, 16], drag: None, menu: None, menu_driver: MenuDriver::default(), overlay: None, fps_frames: 0, fps_since: Instant::now(), fps: None, online: "offl", text: None, shown: Shown { stale: true, ..Shown::default() }, scratch: Scratch::default(), info: Info::default(), status: true, view: None, picked: None, focus_lost: None, cursor_hide_at: None, moved: None, quiet_until: Instant::now() + SETTLE, move_cursor, arrow_cursor, pump, video, scale, output: output.clone(), size, image: Vec::new(), sdl })
         }
 
         /// The window of `output`, drawn the way `render` says. When there is no renderer to have
@@ -689,6 +692,31 @@ mod window {
             }
         }
 
+        /// Opens the window of the vm debugger, or brings it to the front.
+        #[cfg(feature = "vm")]
+        pub fn open_debugger(&mut self) {
+            if let Some(view) = &mut self.debugger_view {
+                view.raise();
+                return;
+            }
+            match crate::debug_view::DebugView::open(&self.video, &format!("{} - debugger", self.title)) {
+                Ok(view) => self.debugger_view = Some(view),
+                Err(e) => log::error!("debugger window: {e}"),
+            }
+        }
+
+        /// Draws the window of the debugger when it is due; `dump` is what it shows (the dashboard and the
+        /// error of the vm, if it has one), asked for only then.
+        #[cfg(feature = "vm")]
+        pub fn update_debugger(&mut self, dump: impl FnOnce() -> (String, Option<String>)) {
+            if let Some(view) = &mut self.debugger_view {
+                if view.due() {
+                    let (dump, error) = dump();
+                    view.draw(&self.pump, &dump, error.as_deref());
+                }
+            }
+        }
+
         /// The color of the window outside of what the surface is drawn on.
         pub fn set_background_color(&mut self, color: [u8; 3]) {
             if color != self.outside {
@@ -761,6 +789,16 @@ mod window {
             let mut moved = false;
             let main_id = self.target.window().id();
             for event in self.pump.poll_iter() {
+                // the window of the debugger has its own events (its keys are not the peripherals' keys)
+                #[cfg(feature = "vm")]
+                if let Some(view) = &mut self.debugger_view {
+                    if view.event(&event) {
+                        if view.wants_close() {
+                            self.debugger_view = None;
+                        }
+                        continue;
+                    }
+                }
                 // keys that press the buttons of the peripherals, whichever window has the keyboard
                 #[cfg(feature = "peripherals")]
                 if let Some(shared) = &self.peripherals {
@@ -1126,6 +1164,14 @@ mod window {
 
         #[cfg(feature = "peripherals")]
         pub fn set_peripherals(&mut self, _shared: Option<crate::int_periph::Shared>) {}
+
+        #[cfg(feature = "vm")]
+        pub fn open_debugger(&mut self) {
+            log::warn!("no window: the debugger cannot be shown");
+        }
+
+        #[cfg(feature = "vm")]
+        pub fn update_debugger(&mut self, _dump: impl FnOnce() -> (String, Option<String>)) {}
 
         #[cfg(feature = "peripherals")]
         pub fn open_peripherals(&mut self) {

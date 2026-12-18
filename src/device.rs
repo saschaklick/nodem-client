@@ -57,7 +57,7 @@ impl Device {
         #[cfg(feature = "vm")]
         {
             env.set_vm_interrupt(crate::time::INDEX, Box::new(crate::time::Time));
-            env.vm_gate = Some(crate::time::gate);
+            env.vm_gate = Some(crate::debug::gate);
         }
         // the real peripherals of a Raspberry Pi: with `periph=hw` in the config, or when there is no peripherals.json
         // to simulate (`periph=sim` keeps the simulation); what has no hardware stays as it was
@@ -119,7 +119,13 @@ impl Device {
 
     /// One frame. Once the intro is over, the start page or program is shown.
     pub fn run(&mut self, control: &mut ClientControl) {
+        #[cfg(feature = "vm")]
+        {
+            self.env.vm_max_ops = crate::debug::begin_frame(&mut self.env.vm);
+        }
         self.env.run();
+        #[cfg(feature = "vm")]
+        crate::debug::end_frame(&self.env.vm);
         if self.show_start && self.env.run_cnt() > self.intro_frames() {
             self.show_start = false;
             self.start(control);
@@ -217,13 +223,19 @@ impl Device {
         #[cfg(not(feature = "peripherals"))]
         let peripherals = false;
         let state = control.control_state.clone();
-        Info { instance, pid: std::process::id(), version: format!("{name} {version} {arch}/{color_mode}"), packages, pages, programs, peripherals, tcp_on: state.tcp_on, tcp_addr: state.tcp_addr, socket_on: state.socket_on }
+        Info { instance, pid: std::process::id(), version: format!("{name} {version} {arch}/{color_mode}"), packages, pages, programs, peripherals, debugger: cfg!(all(feature = "vm", feature = "sdl2")), tcp_on: state.tcp_on, tcp_addr: state.tcp_addr, socket_on: state.socket_on }
     }
 
     /// The simulated peripherals, for the window that shows them.
     #[cfg(feature = "peripherals")]
     pub fn peripherals(&self) -> Option<crate::int_periph::Shared> {
         self.peripherals.clone()
+    }
+
+    /// What the debugger window shows of the vm.
+    #[cfg(feature = "vm")]
+    pub fn debug_dump(&self) -> (String, Option<String>) {
+        (crate::debug::dump(&self.env.vm), crate::debug::error_text(&self.env.vm))
     }
 
     /// Period until the next frame, in ms.

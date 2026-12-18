@@ -26,6 +26,10 @@ mod wifi;
 mod eth;
 #[cfg(feature = "vm")]
 mod time;
+#[cfg(feature = "vm")]
+mod debug;
+#[cfg(all(feature = "vm", feature = "sdl2"))]
+mod debug_view;
 mod pidfile;
 mod attach;
 mod lineedit;
@@ -1000,6 +1004,17 @@ fn run(args: Args) -> Result<(), String> {
         // the window of a framebuffer in memory is closed like any other
         if fb.as_mut().is_some_and(|f| !f.poll()) {
             return Ok(());
+        }
+        // the debugger of the vm: its window is opened by "#debugger" and shows the vm as it is now
+        #[cfg(all(feature = "vm", feature = "sdl2"))]
+        {
+            let open = control.take_debugger();
+            if let Some(display) = display.as_mut() {
+                if open {
+                    display.open_debugger();
+                }
+                display.update_debugger(|| device.debug_dump());
+            }
         }
         #[cfg(feature = "peripherals")]
         {

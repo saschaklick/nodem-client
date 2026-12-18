@@ -72,6 +72,7 @@ pub struct ClientControl {
     pub has_peripherals: bool,
     #[cfg(feature = "peripherals")]
     peripherals_requested: bool,
+    debugger_requested: bool,
     /// The simulated peripherals, for what other instances tell them (`^`); set by the device when it boots.
     #[cfg(feature = "peripherals")]
     pub peripherals: Option<crate::int_periph::Shared>,
@@ -103,6 +104,7 @@ impl ClientControl {
             has_peripherals: false,
             #[cfg(feature = "peripherals")]
             peripherals_requested: false,
+            debugger_requested: false,
             #[cfg(feature = "peripherals")]
             peripherals: None,
             pkg_ready: false,
@@ -288,6 +290,12 @@ impl ClientControl {
         std::mem::take(&mut self.peripherals_requested)
     }
 
+    /// "#debugger": the window of the vm debugger is to be opened.
+    #[cfg(all(feature = "vm", feature = "sdl2"))]
+    pub fn take_debugger(&mut self) -> bool {
+        std::mem::take(&mut self.debugger_requested)
+    }
+
     /// A package was stored and is to be (re)loaded.
     pub fn take_pkg_ready(&mut self) -> bool {
         std::mem::take(&mut self.pkg_ready)
@@ -463,6 +471,11 @@ impl IControl for ClientControl {
         match command {
             "reset" => self.restart = true,
             // opens the window that shows the simulated peripherals (peripherals.json)
+            // opens the window of the vm debugger
+            #[cfg(all(feature = "vm", feature = "sdl2"))]
+            "debugger" => self.debugger_requested = true,
+            #[cfg(not(all(feature = "vm", feature = "sdl2")))]
+            "debugger" => ret = Ret::Error,
             #[cfg(feature = "peripherals")]
             "peripherals" if self.has_peripherals => self.peripherals_requested = true,
             #[cfg(feature = "peripherals")]

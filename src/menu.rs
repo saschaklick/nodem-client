@@ -116,6 +116,8 @@ pub struct Info {
     pub programs: Vec<(u8, String)>,
     /// There are simulated peripherals to show (the menu has an entry for them).
     pub peripherals: bool,
+    /// There is a vm to debug and a window to do it in (the menu has an entry for the debugger).
+    pub debugger: bool,
     /// The control interfaces: the TCP port (with "<bind>:<port>") and the local socket.
     pub tcp_on: bool,
     pub tcp_addr: String,
@@ -238,6 +240,9 @@ pub fn default_items(screens: &[String], output: &OutputConfig, info: &Info, sta
     ]);
     if info.peripherals {
         items.push(Item::command("Peripherals", "#peripherals"));
+    }
+    if info.debugger {
+        items.push(Item::command("Debugger", "#debugger"));
     }
     items.extend([
         Item::separator(),
@@ -506,6 +511,9 @@ impl Core {
 
 #[cfg(feature = "sdl2")]
 pub use driver::ContextMenu;
+/// What the debugger window draws with too: the renderer of the menu and its colors.
+#[cfg(all(feature = "sdl2", feature = "vm"))]
+pub use driver::{BACKGROUND, DISABLED, EDGE, FONT, HIGHLIGHT, HIGHLIGHT_TEXT, Renderer, TEXT, color, fill};
 
 #[cfg(feature = "sdl2")]
 mod driver {
@@ -522,30 +530,30 @@ mod driver {
     use sdl2::{EventPump, VideoSubsystem};
 
     /// The system font of nodem, 4 pixels high.
-    const FONT: Identifier = Identifier::Index(SYS_FONT);
+    pub const FONT: Identifier = Identifier::Index(SYS_FONT);
 
     // SDL_WINDOW_BORDERLESS | ALWAYS_ON_TOP | SKIP_TASKBAR | POPUP_MENU: a popup that the window
     // manager neither decorates nor lists, where the platform has such a window type.
     const WINDOW_FLAGS: u32 = 0x0000_0010 | 0x0000_8000 | 0x0001_0000 | 0x0008_0000;
 
-    const BACKGROUND: [u8; 3] = [38, 38, 42];
-    const TEXT: [u8; 3] = [226, 226, 226];
-    const HIGHLIGHT: [u8; 3] = [58, 110, 200];
-    const HIGHLIGHT_TEXT: [u8; 3] = [255, 255, 255];
-    const DISABLED: [u8; 3] = [116, 116, 120];
+    pub const BACKGROUND: [u8; 3] = [38, 38, 42];
+    pub const TEXT: [u8; 3] = [226, 226, 226];
+    pub const HIGHLIGHT: [u8; 3] = [58, 110, 200];
+    pub const HIGHLIGHT_TEXT: [u8; 3] = [255, 255, 255];
+    pub const DISABLED: [u8; 3] = [116, 116, 120];
     const LINE: [u8; 3] = [92, 92, 98];
-    const EDGE: [u8; 3] = [150, 150, 158];
+    pub const EDGE: [u8; 3] = [150, 150, 158];
 
-    fn color(rgb: [u8; 3]) -> nodem_rs::ColorType {
+    pub fn color(rgb: [u8; 3]) -> nodem_rs::ColorType {
         Color::from_rgb(rgb[0], rgb[1], rgb[2])
     }
 
-    fn text_size(surface: &Surface, text: &str) -> (i32, i32) {
+    pub fn text_size(surface: &Surface, text: &str) -> (i32, i32) {
         let size = surface.get_text_size(FONT, text);
         (size.width as i32, size.height as i32)
     }
 
-    fn fill(surface: &Surface, x: i32, y: i32, w: i32, h: i32, rgb: [u8; 3]) {
+    pub fn fill(surface: &Surface, x: i32, y: i32, w: i32, h: i32, rgb: [u8; 3]) {
         surface.fill_rect(Area { point: Point { x: x as _, y: y as _ }, size: Size { width: w.max(0) as _, height: h.max(0) as _ } }, color(rgb));
     }
 
@@ -596,15 +604,15 @@ mod driver {
 
     /// Draws menus into an image of their own with nodem's renderer, for the drivers that put
     /// the menu on an SDL window. Also what the text is measured with.
-    struct Renderer {
-        surface: Surface,
+    pub struct Renderer {
+        pub surface: Surface,
         fb: Vec<u8>,
         /// RGB24 of the last drawing.
         rgb: Vec<u8>,
     }
 
     impl Renderer {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let mut surface = Surface::new(std::ptr::slice_from_raw_parts_mut(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0), 0, 0);
             // the built-in package has the font
             surface.media.load_pkg(PKG_SYS.as_ptr(), PKG_SYS.len(), 0);
@@ -614,10 +622,15 @@ mod driver {
         /// The RGB24 image of `level`.
         fn draw(&mut self, items: &[Item], level: &Level) -> &[u8] {
             let (w, h) = level.size;
+            self.draw_with(w, h, |surface| draw_level(surface, (0, 0), items, level))
+        }
+
+        /// The RGB24 image of a buffer of `w` x `h` of its own that `f` draws on, with nodem's renderer.
+        pub fn draw_with(&mut self, w: i32, h: i32, f: impl FnOnce(&mut Surface)) -> &[u8] {
             self.fb.clear();
             self.fb.resize(crate::device::framebuffer_size(w as u16, h as u16), 0);
             self.surface.resize(std::ptr::slice_from_raw_parts_mut(self.fb.as_mut_ptr(), self.fb.len()), w as u16, h as u16);
-            draw_level(&mut self.surface, (0, 0), items, level);
+            f(&mut self.surface);
 
             let stencil = Surface::pixel_buffer_size(w as u16, h as u16);
             self.rgb.clear();
@@ -630,7 +643,17 @@ mod driver {
         /// `level` as an SDL image of its own.
         fn image(&mut self, items: &[Item], level: &Level) -> Option<sdl2::surface::Surface<'static>> {
             let (w, h) = level.size;
-            let mut rgb = self.draw(items, level).to_vec();
+            let rgb = self.draw(items, level).to_vec();
+            Self::sdl_image(rgb, w, h)
+        }
+
+        /// What `f` draws on a buffer of `w` x `h` as an SDL image.
+        pub fn image_with(&mut self, w: i32, h: i32, f: impl FnOnce(&mut Surface)) -> Option<sdl2::surface::Surface<'static>> {
+            let rgb = self.draw_with(w, h, f).to_vec();
+            Self::sdl_image(rgb, w, h)
+        }
+
+        fn sdl_image(mut rgb: Vec<u8>, w: i32, h: i32) -> Option<sdl2::surface::Surface<'static>> {
             let image = sdl2::surface::Surface::from_data(&mut rgb, w as u32, h as u32, w as u32 * 3, PixelFormatEnum::RGB24).ok()?;
             // a copy that owns its pixels
             image.convert_format(PixelFormatEnum::RGB24).ok()

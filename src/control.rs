@@ -427,10 +427,10 @@ impl ClientControl {
         let size = self.fb_size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
         // the OLED's resolution is the configured one, as on the nodem-esp32 (empty without a config)
         let oled_size = self.oled_config().map(|(c, _)| format!("{}x{}", c.width, c.height)).unwrap_or_default();
-        // the value of "#iled" has commas of its own, so it is a quoted csv field
+        // the value of "#iled" has commas of its own, so it is the last field and runs to the end of the line
         let iled_size = self.iled_size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
         if hw::ILED {
-            let _ = write!(res, "iled,{},{iled_size},{:.1},\"{}\"\r\n", nodem.iled.is_some() as u8, self.iled_fps, self.iled_config().map(|(c, _)| c.format().replace('"', "\"\"")).unwrap_or_default());
+            let _ = write!(res, "iled,{},{iled_size},{:.1},{}\r\n", nodem.iled.is_some() as u8, self.iled_fps, self.iled_config().map(|(c, _)| c.format()).unwrap_or_default());
         }
         if hw::OLED {
             let _ = write!(res, "oled,{},{},{oled_size},{:.1}\r\n", nodem.oled.is_some() as u8, self.oled_config().map(|(c, _)| c.format()).unwrap_or_default(), self.oled_fps);
@@ -667,13 +667,8 @@ impl IControl for ClientControl {
                     if !hw::supported(key) {
                         continue;
                     }
-                    // "<key>,<value>": csv, a value with commas or quotes (such as "#iled") is quoted
-                    let value = self.store.get_str(key).unwrap_or("");
-                    if value.contains([',', '"']) {
-                        let _ = write!(res, "{key},\"{}\"\r\n", value.replace('"', "\"\""));
-                    } else {
-                        let _ = write!(res, "{key},{value}\r\n");
-                    }
+                    // "<key>,<value>": csv; a value with commas of its own (such as "#nodem") is more fields
+                    let _ = write!(res, "{key},{}\r\n", self.store.get_str(key).unwrap_or(""));
                 }
             }
             _ => ret = Ret::Error,

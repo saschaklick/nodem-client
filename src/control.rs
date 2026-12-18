@@ -430,10 +430,10 @@ impl ClientControl {
         // the value of "#iled" has commas of its own, so it is the last field and runs to the end of the line
         let iled_size = self.iled_size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
         if hw::ILED {
-            let _ = write!(res, "iled,{},{iled_size},{:.1},{}\r\n", nodem.iled.is_some() as u8, self.iled_fps, self.iled_config().map(|(c, _)| c.format()).unwrap_or_default());
+            let _ = write!(res, "iled,{},{iled_size},{:.1},{}\r\n", self.iled_config().is_some() as u8, self.iled_fps, self.iled_config().map(|(c, _)| c.format()).unwrap_or_default());
         }
         if hw::OLED {
-            let _ = write!(res, "oled,{},{},{oled_size},{:.1}\r\n", nodem.oled.is_some() as u8, self.oled_config().map(|(c, _)| c.format()).unwrap_or_default(), self.oled_fps);
+            let _ = write!(res, "oled,{},{},{oled_size},{:.1}\r\n", self.oled_config().is_some() as u8, self.oled_config().map(|(c, _)| c.format()).unwrap_or_default(), self.oled_fps);
         }
         // a build without framebuffer devices has the line only while it is given a virtual one
         if hw::FB_DEVICE || self.fb_config().is_some() {

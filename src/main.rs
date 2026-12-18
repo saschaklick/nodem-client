@@ -1063,7 +1063,6 @@ fn run(args: Args) -> Result<(), String> {
                 fps_since = Instant::now();
             }
         }
-        control.oled_size = oled.as_ref().map(|o| o.size());
         control.iled_size = iled.as_ref().map(|o| o.size());
         control.fb_size = fb.as_ref().map(|f| (f.format.width, f.format.height));
         if let Some(fb) = fb.as_mut().filter(|_| frame_due) {

@@ -62,7 +62,6 @@ pub struct ClientControl {
     /// Frames per second shown on the framebuffer (0 while none is open); set by the main loop.
     pub fb_fps: f32,
     /// Size of the OLED panel that is open and the frames per second sent to it (0 while none is); set by the main loop.
-    pub oled_size: Option<(u16, u16)>,
     pub oled_fps: f32,
     /// The LED matrix size that is open and the frames per second sent to it; set by the main loop.
     pub iled_size: Option<(u16, u16)>,
@@ -96,7 +95,6 @@ impl ClientControl {
             control_state: ControlState::default(),
             fps: 0.0,
             fb_size: None,
-            oled_size: None,
             oled_fps: 0.0,
             iled_size: None,
             iled_fps: 0.0,
@@ -416,28 +414,30 @@ impl ClientControl {
             self.store.get_str("device_name").unwrap_or(""),
         );
 
-        // "sdl2:<on>,<width>x<height>,<fps>": whether the framebuffer is mapped to the window, its
-        // size, and the frames per second it runs at (0 until measured); "fb:<on>,<framebuffer>,<width>x<height>,<fps>":
+        // "sdl2,<on>,<width>x<height>,<fps>": whether the framebuffer is mapped to the window, its
+        // size, and the frames per second it runs at (0 until measured); "fb,<on>,<framebuffer>,<width>x<height>,<fps>":
         // whether it is mapped to the framebuffer, which one (empty for none) and the resolution of the
-        // open framebuffer (empty while it is not open) and the frames per second it is shown at
+        // open framebuffer (empty while it is not open) and the frames per second it is shown at;
+        // "oled,<on>,<config>,<width>x<height>,<fps>" has the configured resolution of the OLED (empty without one)
         let nodem = self.nodem_config();
         // only the outputs this build can drive are there (see `hw`)
         if hw::SDL2 {
-            let _ = write!(res, "sdl2:{},{}x{},{:.1}\r\n", nodem.sdl2.is_some() as u8, nodem.width, nodem.height, self.fps);
+            let _ = write!(res, "sdl2,{},{}x{},{:.1}\r\n", nodem.sdl2.is_some() as u8, nodem.width, nodem.height, self.fps);
         }
         let size = self.fb_size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
-        let oled_size = self.oled_size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
-        // the value of "#iled" has commas of its own, so it is the last field
+        // the OLED's resolution is the configured one, as on the nodem-esp32 (empty without a config)
+        let oled_size = self.oled_config().map(|(c, _)| format!("{}x{}", c.width, c.height)).unwrap_or_default();
+        // the value of "#iled" has commas of its own, so it is a quoted csv field
         let iled_size = self.iled_size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
         if hw::ILED {
-            let _ = write!(res, "iled:{},{iled_size},{:.1},{}\r\n", nodem.iled.is_some() as u8, self.iled_fps, self.iled_config().map(|(c, _)| c.format()).unwrap_or_default());
+            let _ = write!(res, "iled,{},{iled_size},{:.1},\"{}\"\r\n", nodem.iled.is_some() as u8, self.iled_fps, self.iled_config().map(|(c, _)| c.format().replace('"', "\"\"")).unwrap_or_default());
         }
         if hw::OLED {
-            let _ = write!(res, "oled:{},{},{oled_size},{:.1}\r\n", nodem.oled.is_some() as u8, self.oled_config().map(|(c, _)| c.format()).unwrap_or_default(), self.oled_fps);
+            let _ = write!(res, "oled,{},{},{oled_size},{:.1}\r\n", nodem.oled.is_some() as u8, self.oled_config().map(|(c, _)| c.format()).unwrap_or_default(), self.oled_fps);
         }
         // a build without framebuffer devices has the line only while it is given a virtual one
         if hw::FB_DEVICE || self.fb_config().is_some() {
-            let _ = write!(res, "fb:{},{},{size},{:.1}\r\n", nodem.fb.is_some() as u8, self.fb_config().map(|fb| fb.format()).unwrap_or_default(), self.fb_fps);
+            let _ = write!(res, "fb,{},{},{size},{:.1}\r\n", nodem.fb.is_some() as u8, self.fb_config().map(|fb| fb.format()).unwrap_or_default(), self.fb_fps);
         }
     }
 }
@@ -667,7 +667,13 @@ impl IControl for ClientControl {
                     if !hw::supported(key) {
                         continue;
                     }
-                    let _ = write!(res, "{key}={}\r\n", self.store.get_str(key).unwrap_or(""));
+                    // "<key>,<value>": csv, a value with commas or quotes (such as "#iled") is quoted
+                    let value = self.store.get_str(key).unwrap_or("");
+                    if value.contains([',', '"']) {
+                        let _ = write!(res, "{key},\"{}\"\r\n", value.replace('"', "\"\""));
+                    } else {
+                        let _ = write!(res, "{key},{value}\r\n");
+                    }
                 }
             }
             _ => ret = Ret::Error,

@@ -201,7 +201,9 @@ impl Screen {
 /// - `frame:<screen>[:<width>:<height>[:<x>:<y>]]`: the same without decoration or title bar. It
 ///   is moved by dragging its upper left corner, and keeps its new place (<x>, <y>).
 /// - `screen:<screen>[:<width>:<height>[:<x>:<y>]]`: full screen on the screen, the image scaled
-///   to fit. The size and place are not used, but kept for when it is a window or frame again.
+///   to fit. With a <width> and <height> (both over 0) the screen is switched to the display mode of
+///   that resolution (the highest refresh rate it has, see `display::pick_mode`), else it stays in its
+///   desktop mode. The place is not used, but kept for when it is a window or frame again (the size is not).
 ///
 /// - `off`: no window at all (the client runs with a framebuffer, see "fb", or without a screen).
 ///
@@ -374,10 +376,11 @@ impl OutputConfig {
         }
     }
 
-    /// Whether both show the same: the size and place do not matter to a full screen.
+    /// Whether both show the same: the place does not matter to a full screen.
     pub fn same_output(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Screen { screen: a, .. }, Self::Screen { screen: b, .. }) => a == b,
+            // the size is the display mode of the screen
+            (Self::Screen { screen: a, width: aw, height: ah, .. }, Self::Screen { screen: b, width: bw, height: bh, .. }) => a == b && (aw, ah) == (bw, bh),
             _ => self == other,
         }
     }
@@ -391,7 +394,8 @@ impl OutputConfig {
     /// is, so they are there again when the kind of output is changed back.
     pub fn parse_over(s: &str, current: &Self) -> Option<Self> {
         let (mut config, given) = Self::parse_given(s)?;
-        let (width, height) = if given.size { config.size() } else { current.size() };
+        // the size of a full screen is its display mode, so one that is not said is none, not the window's
+        let (width, height) = if given.size || config.is_fullscreen() { config.size() } else { current.size() };
         let pos = if given.pos { config.pos() } else { current.pos() };
         match &mut config {
             Self::Window { width: w, height: h, pos: p, .. } | Self::Screen { width: w, height: h, pos: p, .. } => {
@@ -708,13 +712,16 @@ mod tests {
     fn size_and_place_survive_a_change_of_kind() {
         let window = OutputConfig::parse("window:0:300:200:10:20").unwrap();
         let full = OutputConfig::parse_over("screen:1", &window).unwrap();
-        assert_eq!(full.format(), "screen:1:300:200:10:20");
-        let back = OutputConfig::parse_over("frame:0", &full).unwrap();
+        // the size of a full screen is a display mode: the window's is not taken over
+        assert_eq!(full.format(), "screen:1:0:0:10:20");
+        assert_eq!(OutputConfig::parse_over("screen:1:1280:720", &window).unwrap().size(), (1280, 720));
+        let back = OutputConfig::parse_over("frame:0", &window).unwrap();
         assert_eq!(back.format(), "frame:0:300:200:10:20");
         // what the value says wins, bare "0:0" asks for no size
         assert_eq!(OutputConfig::parse_over("window:0:0:0", &back).unwrap().format(), "window:0:0:0:10:20");
         assert_eq!(OutputConfig::parse_over("window:0:50:60:1:2", &back).unwrap().format(), "window:0:50:60:1:2");
-        assert!(full.same_output(&OutputConfig::parse("screen:1").unwrap()), "the size is of no matter to a full screen");
+        assert!(full.same_output(&OutputConfig::parse("screen:1:0:0:5:5").unwrap()), "the place is of no matter to a full screen");
+        assert!(!full.same_output(&OutputConfig::parse("screen:1:1280:720").unwrap()), "the size is the display mode");
         assert!(!full.same_output(&back));
     }
 

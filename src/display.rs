@@ -218,6 +218,24 @@ mod window {
     use sdl2::render::{Canvas, TextureCreator};
     use sdl2::video::{Window, WindowContext, WindowPos};
     use sdl2::{EventPump, VideoSubsystem};
+    use sdl2::video::DisplayMode;
+
+    /// The display mode of screen `index` for a full screen of `size`: of the modes that have exactly
+    /// that width and height, the one with the highest refresh rate; of those, the desktop's pixel
+    /// format if it has one, else the lowest format value. So the same request always gives the same
+    /// mode. `None` (with a warning) if the screen has no mode of that size: it stays in its desktop mode.
+    pub fn pick_mode(video: &VideoSubsystem, index: i32, size: (u16, u16)) -> Option<DisplayMode> {
+        let desktop = video.desktop_display_mode(index).ok().map(|m| m.format as u32);
+        let count = video.num_display_modes(index).unwrap_or(0);
+        let best = (0..count)
+            .filter_map(|i| video.display_mode(index, i).ok())
+            .filter(|m| m.w == size.0 as i32 && m.h == size.1 as i32)
+            .max_by_key(|m| (m.refresh_rate, Some(m.format as u32) == desktop, std::cmp::Reverse(m.format as u32)));
+        if best.is_none() {
+            log::warn!("screen {index} has no display mode of {}x{}: staying in its desktop mode", size.0, size.1);
+        }
+        best
+    }
     use std::time::{Duration, Instant};
 
     /// One line per screen: "<index>: <id> <width>x<height> at <x>,<y>". The id is the name SDL
@@ -479,7 +497,7 @@ mod window {
             let index = screen_index(video, output.screen())?;
             let bounds = video.display_bounds(index)?;
             if fullscreen {
-                let window = Self::build_fullscreen(video, title, index)?;
+                let window = Self::build_fullscreen(video, title, index, output.size())?;
                 sdl.mouse().show_cursor(false);
                 return Ok(window);
             }
@@ -503,15 +521,26 @@ mod window {
         /// manager numbers the monitors differently than SDL and puts the window on another one
         /// than asked for; the window then lands where it really is, so the other screens are
         /// asked for until it is on the right one.
-        fn build_fullscreen(video: &VideoSubsystem, title: &str, index: i32) -> Result<Window, String> {
+        fn build_fullscreen(video: &VideoSubsystem, title: &str, index: i32, size: (u16, u16)) -> Result<Window, String> {
+            let mode = if size.0 > 0 && size.1 > 0 { pick_mode(video, index, size) } else { None };
             let count = video.num_video_displays()?;
             let target = video.display_bounds(index)?;
             let mut fallback = None;
             for ask in std::iter::once(index).chain((0..count).filter(|i| *i != index)) {
                 let at = video.display_bounds(ask)?;
                 let mut builder = video.window(title, at.width(), at.height());
-                builder.position(at.x(), at.y()).fullscreen_desktop();
+                builder.position(at.x(), at.y());
+                if mode.is_none() {
+                    builder.fullscreen_desktop();
+                }
                 let mut window = builder.build().map_err(|e| e.to_string())?;
+                if let Some(mode) = mode {
+                    // the mode is of the display the window is on, so it is asked for there
+                    let set = window.set_display_mode(Some(mode)).and_then(|()| window.set_fullscreen(sdl2::video::FullscreenType::True));
+                    if let Err(e) = set {
+                        log::warn!("display mode {}x{} on screen {ask}: {e}", size.0, size.1);
+                    }
+                }
                 set_icon(&mut window);
                 // the window manager answers asynchronously
                 let deadline = Instant::now() + Duration::from_millis(400);
